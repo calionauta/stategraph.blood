@@ -1,0 +1,6 @@
+entry = [
+    "stategraph.*",
+]
+
+[complexity]
+max = 25
