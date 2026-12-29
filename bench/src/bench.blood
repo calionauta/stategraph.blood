@@ -1,4 +1,4 @@
-namespace stategraph.sqlite.bench
+namespace stategraph_bench
 
 // Pure Sans-I/O micro-benchmarks for graph compilation, stepping, time-travel planning, and lineage.
 

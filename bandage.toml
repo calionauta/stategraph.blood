@@ -1,6 +1,7 @@
 entry = [
     "stategraph.*",
     "stategraph.sqlite.*",
+    "stategraph_bench.*",
 ]
 
 [complexity]
