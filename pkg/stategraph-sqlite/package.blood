@@ -4,7 +4,7 @@ Package {
     caps: [.Clock, .Fs, .Random, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
     deps: [
-        Dep { name: "stategraph" }
+        Dep { name: "stategraph", caps: [] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
 }

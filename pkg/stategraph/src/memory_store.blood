@@ -3,6 +3,8 @@ namespace stategraph
 priv struct MemState {
     runs: Vec<RunRecord>,
     checkpoints: Vec<CheckpointRecord>,
+    logical_ms: i64,
+    token_seq: u64,
 }
 
 priv fn mem_find_run_idx(runs: Vec<RunRecord>, run_id: str) -> Option<u64> {
@@ -74,7 +76,7 @@ priv fn mem_set_run_head(
 }
 
 priv fn mem_open() -> std.sync.Shared<std.sync.Mutex<MemState>> {
-    std.sync.Shared.new_mutex<MemState>(MemState { runs: [], checkpoints: [] })
+    std.sync.Shared.new_mutex<MemState>(MemState { runs: [], checkpoints: [], logical_ms: 1_000, token_seq: 0u64 })
 }
 
 priv fn mem_close(move handle: std.sync.Shared<std.sync.Mutex<MemState>>) {
@@ -86,6 +88,25 @@ priv fn mem_close(move handle: std.sync.Shared<std.sync.Mutex<MemState>>) {
 pub layer InMemoryStore: Store {
     let handle: std.sync.Shared<std.sync.Mutex<MemState>> = mem_open()
     defer mem_close(move handle)
+
+    fn now_ms() -> i64 {
+        std.sync.Shared.with_mutex(handle, { mut st =>
+            st.logical_ms += 1
+            st.logical_ms
+        })
+    }
+
+    fn next_pause_token() -> str {
+        std.sync.Shared.with_mutex(handle, { mut st =>
+            st.token_seq += 1u64
+            let seq = st.token_seq
+            let raw = std.bytes.of_str("mem-pause-$seq")
+            let digest = std.hash.blake3(raw.view_of())
+            let vec: Vec<u8> = []
+            for b in digest { vec.push(b) }
+            std.text.to_hex(vec)
+        })
+    }
 
     fn insert_run(rec: RunRecord) fails { GraphError } {
         let res: Result<(), GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
@@ -236,6 +257,8 @@ priv fn atomic_release(move f: std.sync.Shared<std.sync.Atomic<bool>>) {
 /// or `claim_pause_resume` call when `fail_next` is set to `true` (resetting it to `false` atomically).
 pub layer FaultyStore(move fail_next: std.sync.Shared<std.sync.Atomic<bool>>): Store needs { Store } {
     defer atomic_release(move fail_next)
+    fn now_ms() -> i64 { Store.now_ms() }
+    fn next_pause_token() -> str { Store.next_pause_token() }
     fn insert_run(rec: RunRecord) fails { GraphError } { Store.insert_run(rec)? }
     fn load_run(run_id: str) -> Option<RunRecord> fails { GraphError } { Store.load_run(run_id)? }
     fn update_run_head(run_id: str, status: RunStatus, current_revision: i64, current_node: str, now_ms: i64) fails { GraphError } {

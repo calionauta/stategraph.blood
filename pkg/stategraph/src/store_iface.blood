@@ -4,6 +4,8 @@ namespace stategraph
 /// Implementations (`InMemoryStore`, `stategraph.sqlite.SqliteStore`, or custom host stores)
 /// must apply `commit_new_run`, `commit_step`, and `claim_pause_resume` atomically.
 pub shareable service Store {
+    fn now_ms() -> i64
+    fn next_pause_token() -> str
     fn insert_run(rec: RunRecord) fails { GraphError }
     fn load_run(run_id: str) -> Option<RunRecord> fails { GraphError }
     fn update_run_head(run_id: str, status: RunStatus, current_revision: i64, current_node: str, now_ms: i64) fails { GraphError }

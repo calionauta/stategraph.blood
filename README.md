@@ -1,18 +1,18 @@
 # stategraph.blood
 
-Standalone pure-Blood cyclic **StateGraph** engine with a strict **zero-dependency, zero-capability** Sans-I/O core (`deps: []`, `caps: []`) and an optional SQLite WAL adapter (`stategraph.sqlite`, `path: "sqlite"`).
+Standalone pure-Blood cyclic **StateGraph** engine split into a strict **zero-dependency, zero-capability** core (`pkg/stategraph`, `deps: []`, `caps: []`) and an optional SQLite WAL adapter (`pkg/stategraph-sqlite`, `deps: [stategraph, bsqlite]`).
 
-- **Pure core (`.` / `stategraph`)**: `SCHEMA_VERSION`, `migrations()`, `SCHEMA_SQL`, `Graph`, `Graph.validate_all()`, `CompiledGraph`, `step()`, `plan_time_travel()`, `build_lineage()`, `build_revision_chain()`, `Store` service interface, `InMemoryStore`, `FaultyStore`, `assert_trace()`, typed `GraphError` with `.code()` and `.hint()`, `pkg/verify` deterministic simulation tests, and `blood bench` micro-benchmarks.
-- **SQLite WAL adapter (`sqlite/` / `stategraph.sqlite`)**: `apply_migrations()`, `SqliteStore` implementing atomic single-transaction `commit_new_run`, `commit_step`, and `claim_pause_resume` (`BEGIN IMMEDIATE ... COMMIT`).
+- **`pkg/stategraph` (`stategraph`)**: `SCHEMA_VERSION`, `migrations()`, `SCHEMA_SQL`, `Graph`, `Graph.validate_all()`, `CompiledGraph`, `step()`, `plan_time_travel()`, `build_lineage()`, `build_revision_chain()`, `Store` service interface, zero-cap `start`/`resume`/`continue_run`/`revert`/`fork`, `InMemoryStore`, `FaultyStore`, `assert_trace()`, typed `GraphError` with `.code()` and `.hint()`, `pkg/verify` deterministic simulation tests, and `blood bench` micro-benchmarks.
+- **`pkg/stategraph-sqlite` (`stategraph.sqlite`)**: `apply_migrations()`, `SqliteStore` implementing atomic single-transaction `commit_new_run`, `commit_step`, and `claim_pause_resume` (`BEGIN IMMEDIATE ... COMMIT`), wall-clock timestamps, and 256-bit CSPRNG pause tokens.
 
 ## Installation
 
-### 1. Embedded Sans-I/O Core Only (Zero Deps, Zero Grants — e.g. `dag.blood`)
+### 1. Pure Zero-Dep Core Only (Zero Deps, Zero Grants — e.g. `dag.blood`)
 
 ```blood
 Dep {
     name: "stategraph"
-    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.0" }
+    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.0", path: "pkg/stategraph" }
     caps: []
 }
 ```
@@ -22,12 +22,12 @@ Dep {
 ```blood
 Dep {
     name: "stategraph"
-    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.0" }
+    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.0", path: "pkg/stategraph" }
     caps: []
 }
 Dep {
     name: "stategraph.sqlite"
-    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.0", path: "sqlite" }
+    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.0", path: "pkg/stategraph-sqlite" }
     caps: [.Clock, .Fs, .Random, .Stdio]
 }
 ```
@@ -52,9 +52,9 @@ let g = stategraph.Graph.new("review_turn")
     .edge("publish", stategraph.END)
     .compile()?
 
-// Use `stategraph.InMemoryStore` for zero-I/O tests, or `stategraph.sqlite.SqliteStore(db_path)` for WAL persistence.
-provide { stategraph.InMemoryStore, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-    let res = stategraph.start<TurnState>(g, "run-1", init, handler, stategraph.RunOptions { max_steps: 20, now_ms: .Some(1_000) })?
+// Pure zero-I/O execution with InMemoryStore, or swap in stategraph.sqlite.SqliteStore(db_path).
+provide { stategraph.InMemoryStore } {
+    let res = stategraph.start<TurnState>(g, "run-1", init, handler, stategraph.RunOptions { max_steps: 20 })?
 }
 ```
 
@@ -62,7 +62,7 @@ provide { stategraph.InMemoryStore, std.sys.Clock.Fixed, std.sys.Random.Fixed } 
 
 - `Graph.compile()` fails fast on the first topology violation.
 - `Graph.validate_all()` collects every topology error in one pass.
-- `GraphError.code(e)` returns a stable machine-readable code (`"TOPOLOGY_ERROR"`, `"UNKNOWN_NODE"`, `"PAUSE_TOKEN_MISMATCH"`, etc.) and `GraphError.hint(e)` returns an actionable remediation hint.
+- `GraphError.code(e)` returns a stable machine-readable code and `GraphError.hint(e)` returns an actionable remediation hint.
 
 ## Versioned Migrations
 
@@ -75,7 +75,7 @@ blood pkg fetch
 blood --frozen check
 blood test
 blood bench
-blood lint src/*.blood sqlite/src/*.blood
+blood lint pkg/stategraph/src/*.blood pkg/stategraph-sqlite/src/*.blood
 bandage --fail-on warn && bandage complexity
 ```
 

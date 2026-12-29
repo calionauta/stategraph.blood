@@ -52,7 +52,7 @@ test "verify property: randomized cyclic pause/resume/fork/revert invariants ove
         let do_wrong_tok = t.pick(2u64) == 1u64
         let do_fork = t.pick(2u64) == 1u64
         let do_revert = t.pick(2u64) == 1u64
-        provide { stategraph.InMemoryStore, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { stategraph.InMemoryStore } {
             let init = SimState { turns: 0, target_turns, approved: start_approved }
             let r1 = try stategraph.start<SimState>(g, "r1", init, sim_handler, stategraph.RunOptions { max_steps: 40, now_ms: .Some(1_000) })
             let .Ok(res1) = r1 else { return false }
@@ -129,7 +129,7 @@ test "pure FaultyStore proves atomic rollback leaves zero partial state on commi
     let fail_next = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move fail_next)
 
-    provide { stategraph.InMemoryStore, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { stategraph.InMemoryStore } {
         let share = std.sync.Shared.share(fail_next)
         provide { stategraph.FaultyStore(move share) } {
             let init = SimState { turns: 0, target_turns: 2, approved: true }

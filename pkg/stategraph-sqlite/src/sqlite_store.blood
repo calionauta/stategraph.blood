@@ -149,9 +149,18 @@ priv const SELECT_CHECKPOINT_COLS: str = "run_id, revision, parent_run_id, paren
 
 /// Shareable pure-Blood SQLite store backed by `bsqlite` (WAL mode on disk files).
 /// Applies `stategraph.migrations()` automatically and executes multi-row transitions atomically.
-pub layer SqliteStore(path: str): stategraph.Store needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+pub layer SqliteStore(path: str): stategraph.Store needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
     let handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>> = sg_open(path)?
     defer sg_close(move handle)
+
+    fn now_ms() -> i64 {
+        std.sys.Clock.wall().ns / 1_000_000
+    }
+
+    fn next_pause_token() -> str {
+        let raw: Vec<u8> = std.sys.Random.bytes(32) ?? []
+        std.text.to_hex(raw)
+    }
 
     fn insert_run(rec: stategraph.RunRecord) fails { stategraph.GraphError } {
         let res = std.sync.Shared.with_mutex(handle, { mut st =>
