@@ -149,7 +149,7 @@ priv fn persist_pause<S: std.Json>(
 ) -> RunResult<S> needs { Store, std.sys.Random } fails { GraphError } {
     let tok = gen_pause_token()
     let key = step_key(spec.run_id, spec.next_rev, spec.node_id)
-    Store.append_checkpoint(CheckpointRecord {
+    let ck = CheckpointRecord {
         run_id: spec.run_id.clone(),
         revision: spec.next_rev,
         parent_run_id: spec.run_id.clone(),
@@ -166,8 +166,8 @@ priv fn persist_pause<S: std.Json>(
         resume_answer_json: "",
         error_text: "",
         created_at_ms: spec.now_ms,
-    })?
-    Store.update_run_head(spec.run_id, .Paused, spec.next_rev, spec.node_id, spec.now_ms)?
+    }
+    Store.commit_step(spec.run_id, .Paused, spec.next_rev, spec.node_id, spec.now_ms, ck)?
     let st = decode_state<S>(spec.state_json)?
     .Paused {
         run_id: spec.run_id.clone(),
@@ -212,7 +212,7 @@ priv fn apply_decision<S: std.Json>(
 ) -> Option<RunResult<S>> needs { Store, std.sys.Random } fails { GraphError } {
     match decision {
         .Advance { from_node, next_node, branch, state_json, .. } => {
-            Store.append_checkpoint(CheckpointRecord {
+            let ck = CheckpointRecord {
                 run_id: run_id.clone(),
                 revision: next_rev,
                 parent_run_id: run_id.clone(),
@@ -229,12 +229,12 @@ priv fn apply_decision<S: std.Json>(
                 resume_answer_json: "",
                 error_text: "",
                 created_at_ms: now_ms,
-            })?
-            Store.update_run_head(run_id, .Running, next_rev, next_node, now_ms)?
+            }
+            Store.commit_step(run_id, .Running, next_rev, next_node, now_ms, ck)?
             .None
         }
         .Complete { from_node, state_json, .. } => {
-            Store.append_checkpoint(CheckpointRecord {
+            let ck = CheckpointRecord {
                 run_id: run_id.clone(),
                 revision: next_rev,
                 parent_run_id: run_id.clone(),
@@ -251,8 +251,8 @@ priv fn apply_decision<S: std.Json>(
                 resume_answer_json: "",
                 error_text: "",
                 created_at_ms: now_ms,
-            })?
-            Store.update_run_head(run_id, .Completed, next_rev, END, now_ms)?
+            }
+            Store.commit_step(run_id, .Completed, next_rev, END, now_ms, ck)?
             let st = decode_state<S>(state_json)?
             .Some(.Completed { run_id: run_id.clone(), revision: next_rev, state: st })
         }
@@ -377,7 +377,7 @@ pub fn start<S: std.Json>(
     let first_node = g.resolve_next(START)?
     let now_ms = resolve_now_ms(options.now_ms)
     let init_json = std.json.encode<S>(initial)
-    Store.insert_run(RunRecord {
+    let init_run = RunRecord {
         id: run_id.clone(),
         graph_name: g.name.clone(),
         status: .Running,
@@ -387,8 +387,8 @@ pub fn start<S: std.Json>(
         parent_revision: -1,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
-    })?
-    Store.append_checkpoint(CheckpointRecord {
+    }
+    let init_ck = CheckpointRecord {
         run_id: run_id.clone(),
         revision: 0,
         parent_run_id: "",
@@ -405,7 +405,8 @@ pub fn start<S: std.Json>(
         resume_answer_json: "",
         error_text: "",
         created_at_ms: now_ms,
-    })?
+    }
+    Store.commit_new_run(init_run, init_ck)?
     drive_run<S>(g, run_id, options.max_steps, now_ms, handler)?
 }
 
@@ -550,12 +551,17 @@ priv fn apply_time_travel(
         },
         now_ms,
     )?
-    if plan.new_run is .Some(nr) {
-        Store.insert_run(nr)?
-    }
-    Store.append_checkpoint(plan.checkpoint.dup())?
-    if plan.head_update is .Some(upd) {
-        Store.update_run_head(upd.run_id, upd.status, upd.current_revision, upd.current_node, upd.updated_at_ms)?
+    match (plan.new_run, plan.head_update) {
+        (.Some(nr), _) => Store.commit_new_run(nr, plan.checkpoint.dup())?
+        (.None, .Some(upd)) => Store.commit_step(
+            upd.run_id,
+            upd.status,
+            upd.current_revision,
+            upd.current_node,
+            upd.updated_at_ms,
+            plan.checkpoint.dup(),
+        )?
+        (.None, .None) => Store.append_checkpoint(plan.checkpoint.dup())?
     }
     plan
 }

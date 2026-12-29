@@ -1,0 +1,72 @@
+namespace stategraph
+
+/// Thread-safe shareable storage seam for durable StateGraph execution.
+/// Implementations (`InMemoryStore`, `stategraph.sqlite.SqliteStore`, or custom host stores)
+/// must apply `commit_new_run`, `commit_step`, and `claim_pause_resume` atomically.
+pub shareable service Store {
+    fn insert_run(rec: RunRecord) fails { GraphError }
+    fn load_run(run_id: str) -> Option<RunRecord> fails { GraphError }
+    fn update_run_head(run_id: str, status: RunStatus, current_revision: i64, current_node: str, now_ms: i64) fails { GraphError }
+    fn append_checkpoint(rec: CheckpointRecord) fails { GraphError }
+    /// Atomically insert a new run row and its initial checkpoint revision (used by `start` and `fork`).
+    fn commit_new_run(run: RunRecord, checkpoint: CheckpointRecord) fails { GraphError }
+    /// Atomically append a checkpoint revision and advance `sg_runs` head (used by step transitions and `revert`).
+    fn commit_step(
+        run_id: str,
+        status: RunStatus,
+        current_revision: i64,
+        current_node: str,
+        now_ms: i64,
+        checkpoint: CheckpointRecord,
+    ) fails { GraphError }
+    fn load_checkpoint(run_id: str, revision: i64) -> Option<CheckpointRecord> fails { GraphError }
+    fn load_latest_checkpoint(run_id: str) -> Option<CheckpointRecord> fails { GraphError }
+    fn list_checkpoints(run_id: str) -> Vec<CheckpointRecord> fails { GraphError }
+    /// Atomically verify `(expected_revision, pause_token)` on a paused run, flip to `Running`, and append the resume checkpoint.
+    fn claim_pause_resume(
+        run_id: str,
+        pause_token: str,
+        expected_revision: i64,
+        next_revision: i64,
+        paused_node_id: str,
+        state_json: str,
+        resume_answer_json: str,
+        step_key: str,
+        now_ms: i64,
+    ) -> bool fails { GraphError }
+}
+
+/// Parameters for constructing the `Running` checkpoint appended by `claim_pause_resume`.
+@derive(Eq, Show)
+pub struct ResumeSpec {
+    pub run_id: str,
+    pub next_revision: i64,
+    pub expected_revision: i64,
+    pub paused_node_id: str,
+    pub state_json: str,
+    pub resume_answer_json: str,
+    pub step_key: str,
+    pub now_ms: i64,
+}
+
+/// Build the canonical `Running` checkpoint appended when `claim_pause_resume` succeeds.
+pub fn resume_checkpoint(spec: ResumeSpec) -> CheckpointRecord {
+    CheckpointRecord {
+        run_id: spec.run_id.clone(),
+        revision: spec.next_revision,
+        parent_run_id: spec.run_id.clone(),
+        parent_revision: spec.expected_revision,
+        node_id: spec.paused_node_id.clone(),
+        next_node_id: spec.paused_node_id.clone(),
+        branch: "",
+        status: .Running,
+        step_key: spec.step_key.clone(),
+        state_json: spec.state_json.clone(),
+        pause_token: "",
+        pause_reason: "",
+        pause_prompt_json: "",
+        resume_answer_json: spec.resume_answer_json.clone(),
+        error_text: "",
+        created_at_ms: spec.now_ms,
+    }
+}

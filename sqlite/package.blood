@@ -1,0 +1,10 @@
+Package {
+    name: "stategraph.sqlite"
+    version: "0.2.0"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "stategraph" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

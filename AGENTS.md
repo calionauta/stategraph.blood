@@ -1,19 +1,17 @@
 # Agent Instructions
 
-Standalone pure-Blood cyclic StateGraph package (`deps: [bsqlite]` only) split into a pure Sans-I/O core (`src/core.blood`, `src/timetravel.blood`) and an optional SQLite WAL persistence/runner shell (`src/store.blood`, `src/runner.blood`).
+This is a 2-member Blood workspace (`workspace.blood` + member `package.blood` manifests):
+- Root `.` (`stategraph`): **zero-dependency, zero-capability** (`deps: []`, `caps: []`) pure Sans-I/O cyclic StateGraph core, `migrations()`, `Store` interface, `InMemoryStore`, `FaultyStore`, deterministic simulation tests (`pkg/verify`), and benchmarks (`blood bench`).
+- `sqlite/` (`stategraph.sqlite`): optional pure-Blood SQLite WAL adapter (`deps: [stategraph, bsqlite]`) implementing atomic `commit_new_run`, `commit_step`, and `claim_pause_resume` transactions.
 
 ## Workflow & Checks
 
 - Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-- Run `blood pkg fetch`, `blood --frozen check`, `blood test`, `blood lint src/*.blood`, and `bandage --fail-on warn` after edits.
-- Keep touched functions within `bandage` complexity limits (`max = 25` in `bandage.toml`). Never silence real findings with `blood-lint.json` allow lists or unjustified `bandage-ignore-next-line` comments.
+- Run `blood pkg fetch`, `blood --frozen check`, `blood test`, `blood bench`, `blood lint src/*.blood sqlite/src/*.blood`, and `bandage --fail-on warn && bandage complexity` after edits.
+- Never add `bsqlite` or host I/O dependencies to root `package.blood` — keep `deps: []` and `caps: []`.
+- Never silence real findings with `blood-lint.json` allow lists or unjustified `bandage-ignore-next-line` comments.
 
-## Architectural Boundaries
+## Language & Docs
 
-- Keep `src/core.blood` and `src/timetravel.blood` strictly Sans-I/O: zero `needs { ... }`, zero `bsqlite`, zero `Store`.
-- Keep `package.blood` minimal (`deps: [bsqlite]` only, zero HTTP/console/DAG dependencies).
-- Keep all code, identifiers, filenames, comments, and documentation in **English**.
-
-## Where Docs Live
-
-- `README.md` = setup, usage, API overview, Sans-I/O embedding, and toolchain upgrade steps (only doc page).
+- All code, identifiers, filenames, comments, and documentation must be in **English**.
+- `README.md` is the only doc page.

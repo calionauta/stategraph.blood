@@ -1,0 +1,303 @@
+namespace stategraph
+
+priv struct MemState {
+    runs: Vec<RunRecord>,
+    checkpoints: Vec<CheckpointRecord>,
+}
+
+priv fn mem_find_run_idx(runs: Vec<RunRecord>, run_id: str) -> Option<u64> {
+    for i in 0..runs.len() {
+        if runs[i].id == run_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mem_find_ck_idx(cks: Vec<CheckpointRecord>, run_id: str, revision: i64) -> Option<u64> {
+    for i in 0..cks.len() {
+        if cks[i].run_id == run_id && cks[i].revision == revision {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mem_latest_ck(cks: Vec<CheckpointRecord>, run_id: str) -> Option<CheckpointRecord> {
+    let best: Option<CheckpointRecord> = .None
+    for ck in cks {
+        if ck.run_id == run_id {
+            let take = match best {
+                .None => true
+                .Some(prev) => ck.revision > prev.revision
+            }
+            if take {
+                best = .Some(ck.dup())
+            }
+        }
+    }
+    best
+}
+
+priv fn mem_insert_run_checked(mut st: MemState, rec: RunRecord) -> Result<(), GraphError> {
+    if mem_find_run_idx(st.runs, rec.id) is .Some(_) {
+        return .Err(GraphError { kind: .RunExists, message: "run '${rec.id}' already exists" })
+    }
+    st.runs.push(rec.dup())
+    .Ok(())
+}
+
+priv fn mem_append_ck_checked(mut st: MemState, rec: CheckpointRecord) -> Result<(), GraphError> {
+    if mem_find_ck_idx(st.checkpoints, rec.run_id, rec.revision) is .Some(_) {
+        return .Err(GraphError { kind: .StorageError, message: "duplicate checkpoint (${rec.run_id}, rev ${rec.revision})" })
+    }
+    st.checkpoints.push(rec.dup())
+    .Ok(())
+}
+
+priv fn mem_set_run_head(
+    mut st: MemState,
+    run_id: str,
+    status: RunStatus,
+    current_revision: i64,
+    current_node: str,
+    now_ms: i64,
+) -> Result<(), GraphError> {
+    let .Some(idx) = mem_find_run_idx(st.runs, run_id) else {
+        return .Err(GraphError { kind: .RunNotFound, message: "run '$run_id' not found" })
+    }
+    st.runs[idx].status = status
+    st.runs[idx].current_revision = current_revision
+    st.runs[idx].current_node = current_node.clone()
+    st.runs[idx].updated_at_ms = now_ms
+    .Ok(())
+}
+
+priv fn mem_open() -> std.sync.Shared<std.sync.Mutex<MemState>> {
+    std.sync.Shared.new_mutex<MemState>(MemState { runs: [], checkpoints: [] })
+}
+
+priv fn mem_close(move handle: std.sync.Shared<std.sync.Mutex<MemState>>) {
+    std.sync.Shared.release_mutex<MemState>(move handle)
+}
+
+/// Pure zero-dependency, zero-capability in-memory `Store` layer with atomic semantics.
+/// Suitable for unit tests, deterministic simulation (`pkg/verify`), and Wasm hosts.
+pub layer InMemoryStore: Store {
+    let handle: std.sync.Shared<std.sync.Mutex<MemState>> = mem_open()
+    defer mem_close(move handle)
+
+    fn insert_run(rec: RunRecord) fails { GraphError } {
+        let res: Result<(), GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
+            mem_insert_run_checked(mut st, rec)
+        })
+        if res is .Err(e) { fail e }
+    }
+
+    fn load_run(run_id: str) -> Option<RunRecord> fails { GraphError } {
+        std.sync.Shared.with_mutex(handle, { st =>
+            match mem_find_run_idx(st.runs, run_id) {
+                .Some(idx) => .Some(st.runs[idx].dup())
+                .None => .None
+            }
+        })
+    }
+
+    fn update_run_head(run_id: str, status: RunStatus, current_revision: i64, current_node: str, now_ms: i64) fails { GraphError } {
+        let res: Result<(), GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
+            mem_set_run_head(mut st, run_id, status, current_revision, current_node, now_ms)
+        })
+        if res is .Err(e) { fail e }
+    }
+
+    fn append_checkpoint(rec: CheckpointRecord) fails { GraphError } {
+        let res: Result<(), GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
+            mem_append_ck_checked(mut st, rec)
+        })
+        if res is .Err(e) { fail e }
+    }
+
+    fn commit_new_run(run: RunRecord, checkpoint: CheckpointRecord) fails { GraphError } {
+        let res: Result<(), GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
+            if mem_find_run_idx(st.runs, run.id) is .Some(_) {
+                return Result.Err(GraphError { kind: .RunExists, message: "run '${run.id}' already exists" })
+            }
+            if mem_find_ck_idx(st.checkpoints, checkpoint.run_id, checkpoint.revision) is .Some(_) {
+                return Result.Err(GraphError { kind: .StorageError, message: "duplicate initial checkpoint" })
+            }
+            st.runs.push(run.dup())
+            st.checkpoints.push(checkpoint.dup())
+            Result.Ok(())
+        })
+        if res is .Err(e) { fail e }
+    }
+
+    fn commit_step(
+        run_id: str,
+        status: RunStatus,
+        current_revision: i64,
+        current_node: str,
+        now_ms: i64,
+        checkpoint: CheckpointRecord,
+    ) fails { GraphError } {
+        let res: Result<(), GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
+            if mem_find_ck_idx(st.checkpoints, checkpoint.run_id, checkpoint.revision) is .Some(_) {
+                return Result.Err(GraphError { kind: .StorageError, message: "duplicate checkpoint revision ${checkpoint.revision}" })
+            }
+            let upd = mem_set_run_head(mut st, run_id, status, current_revision, current_node, now_ms)
+            if upd is .Err(e) { return Result.Err(e) }
+            st.checkpoints.push(checkpoint.dup())
+            Result.Ok(())
+        })
+        if res is .Err(e) { fail e }
+    }
+
+    fn load_checkpoint(run_id: str, revision: i64) -> Option<CheckpointRecord> fails { GraphError } {
+        std.sync.Shared.with_mutex(handle, { st =>
+            match mem_find_ck_idx(st.checkpoints, run_id, revision) {
+                .Some(idx) => .Some(st.checkpoints[idx].dup())
+                .None => .None
+            }
+        })
+    }
+
+    fn load_latest_checkpoint(run_id: str) -> Option<CheckpointRecord> fails { GraphError } {
+        std.sync.Shared.with_mutex(handle, { st =>
+            mem_latest_ck(st.checkpoints, run_id)
+        })
+    }
+
+    fn list_checkpoints(run_id: str) -> Vec<CheckpointRecord> fails { GraphError } {
+        std.sync.Shared.with_mutex(handle, { st =>
+            let out: Vec<CheckpointRecord> = []
+            for ck in st.checkpoints {
+                if ck.run_id == run_id {
+                    out.push(ck.dup())
+                }
+            }
+            out.sort_by({ a, b =>
+                if a.revision < b.revision { std.Ordering.Less }
+                else if a.revision > b.revision { std.Ordering.Greater }
+                else { std.Ordering.Equal }
+            })
+            out
+        })
+    }
+
+    fn claim_pause_resume(
+        run_id: str,
+        pause_token: str,
+        expected_revision: i64,
+        next_revision: i64,
+        paused_node_id: str,
+        state_json: str,
+        resume_answer_json: str,
+        step_key: str,
+        now_ms: i64,
+    ) -> bool fails { GraphError } {
+        let res: Result<bool, GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
+            let .Some(ridx) = mem_find_run_idx(st.runs, run_id) else {
+                return Result.Ok(false)
+            }
+            if !(st.runs[ridx].status is .Paused) || st.runs[ridx].current_revision != expected_revision {
+                return Result.Ok(false)
+            }
+            let .Some(cidx) = mem_find_ck_idx(st.checkpoints, run_id, expected_revision) else {
+                return Result.Ok(false)
+            }
+            if st.checkpoints[cidx].pause_token != pause_token {
+                return Result.Ok(false)
+            }
+            let ck = resume_checkpoint(ResumeSpec {
+                run_id: run_id.clone(),
+                next_revision,
+                expected_revision,
+                paused_node_id: paused_node_id.clone(),
+                state_json: state_json.clone(),
+                resume_answer_json: resume_answer_json.clone(),
+                step_key: step_key.clone(),
+                now_ms,
+            })
+            st.checkpoints.push(ck)
+            st.runs[ridx].status = .Running
+            st.runs[ridx].current_revision = next_revision
+            st.runs[ridx].updated_at_ms = now_ms
+            Result.Ok(true)
+        })
+        match res { .Ok(v) => v, .Err(e) => fail e }
+    }
+}
+
+priv fn atomic_release(move f: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.release_atomic(move f)
+}
+
+/// Fault-injection wrapper around any `Store` layer: fails the next `commit_new_run`, `commit_step`,
+/// or `claim_pause_resume` call when `fail_next` is set to `true` (resetting it to `false` atomically).
+pub layer FaultyStore(move fail_next: std.sync.Shared<std.sync.Atomic<bool>>): Store needs { Store } {
+    defer atomic_release(move fail_next)
+    fn insert_run(rec: RunRecord) fails { GraphError } { Store.insert_run(rec)? }
+    fn load_run(run_id: str) -> Option<RunRecord> fails { GraphError } { Store.load_run(run_id)? }
+    fn update_run_head(run_id: str, status: RunStatus, current_revision: i64, current_node: str, now_ms: i64) fails { GraphError } {
+        Store.update_run_head(run_id, status, current_revision, current_node, now_ms)?
+    }
+    fn append_checkpoint(rec: CheckpointRecord) fails { GraphError } { Store.append_checkpoint(rec)? }
+    fn commit_new_run(run: RunRecord, checkpoint: CheckpointRecord) fails { GraphError } {
+        let tripped = std.sync.Shared.with(fail_next, { f => f.swap(false, std.sync.Ordering.AcqRel) })
+        if tripped { fail GraphError { kind: .StorageError, message: "injected commit_new_run fault" } }
+        Store.commit_new_run(run, checkpoint)?
+    }
+    fn commit_step(
+        run_id: str,
+        status: RunStatus,
+        current_revision: i64,
+        current_node: str,
+        now_ms: i64,
+        checkpoint: CheckpointRecord,
+    ) fails { GraphError } {
+        let tripped = std.sync.Shared.with(fail_next, { f => f.swap(false, std.sync.Ordering.AcqRel) })
+        if tripped { fail GraphError { kind: .StorageError, message: "injected commit_step fault" } }
+        Store.commit_step(run_id, status, current_revision, current_node, now_ms, checkpoint)?
+    }
+    fn load_checkpoint(run_id: str, revision: i64) -> Option<CheckpointRecord> fails { GraphError } {
+        Store.load_checkpoint(run_id, revision)?
+    }
+    fn load_latest_checkpoint(run_id: str) -> Option<CheckpointRecord> fails { GraphError } {
+        Store.load_latest_checkpoint(run_id)?
+    }
+    fn list_checkpoints(run_id: str) -> Vec<CheckpointRecord> fails { GraphError } {
+        Store.list_checkpoints(run_id)?
+    }
+    fn claim_pause_resume(
+        run_id: str,
+        pause_token: str,
+        expected_revision: i64,
+        next_revision: i64,
+        paused_node_id: str,
+        state_json: str,
+        resume_answer_json: str,
+        step_key: str,
+        now_ms: i64,
+    ) -> bool fails { GraphError } {
+        let tripped = std.sync.Shared.with(fail_next, { f => f.swap(false, std.sync.Ordering.AcqRel) })
+        if tripped { fail GraphError { kind: .StorageError, message: "injected claim_pause_resume fault" } }
+        Store.claim_pause_resume(run_id, pause_token, expected_revision, next_revision, paused_node_id, state_json, resume_answer_json, step_key, now_ms)?
+    }
+}
+
+/// Assert that the node sequence visited in `run_id` matches `expected_nodes` (excluding `START` and revert markers).
+pub fn assert_trace(run_id: str, expected_nodes: Vec<str>) needs { Store } fails { GraphError } {
+    let rows = Store.list_checkpoints(run_id)?
+    let actual: Vec<str> = []
+    for r in rows {
+        if r.node_id != START && r.branch != REVERT_BRANCH && r.resume_answer_json.is_empty() {
+            actual.push(r.node_id.clone())
+        }
+    }
+    if actual != expected_nodes {
+        fail GraphError {
+            kind: .InvalidBoundary,
+            message: "trace mismatch for '$run_id': got ${actual.len()} nodes, expected ${expected_nodes.len()}",
+        }
+    }
+}
