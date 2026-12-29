@@ -54,7 +54,7 @@ pub enum RunResult<S> {
 }
 
 /// Options for standalone execution (`start`, `resume`, `continue_run`).
-/// When `now_ms` is `.None`, timestamps are read from `std.sys.Clock`.
+/// When `now_ms` is `.None`, timestamps are read from `Store.now_ms()`.
 @derive(Copy, Eq, Show)
 pub struct RunOptions {
     pub max_steps: u64 = 64,
@@ -93,16 +93,15 @@ pub struct TypedTimeTravelResult<S> {
     pub checkpoint: Checkpoint<S>,
 }
 
-priv fn resolve_now_ms(opt: Option<i64>) -> i64 needs { std.sys.Clock } {
+priv fn resolve_now_ms(opt: Option<i64>) -> i64 needs { Store } {
     match opt {
         .Some(ms) => ms
-        .None => std.sys.Clock.wall().ns / 1_000_000
+        .None => Store.now_ms()
     }
 }
 
-priv fn gen_pause_token() -> str needs { std.sys.Random } {
-    let raw: Vec<u8> = std.sys.Random.bytes(32) ?? []
-    std.text.to_hex(raw)
+priv fn gen_pause_token() -> str needs { Store } {
+    Store.next_pause_token()
 }
 
 priv fn decode_state<S: std.Json>(raw: str) -> S fails { GraphError } {
@@ -146,10 +145,10 @@ priv struct PauseSpec {
 
 priv fn persist_pause<S: std.Json>(
     spec: PauseSpec,
-) -> RunResult<S> needs { Store, std.sys.Random } fails { GraphError } {
+) -> RunResult<S> needs { Store } fails { GraphError } {
     let tok = gen_pause_token()
     let key = step_key(spec.run_id, spec.next_rev, spec.node_id)
-    Store.append_checkpoint(CheckpointRecord {
+    let ck = CheckpointRecord {
         run_id: spec.run_id.clone(),
         revision: spec.next_rev,
         parent_run_id: spec.run_id.clone(),
@@ -166,8 +165,8 @@ priv fn persist_pause<S: std.Json>(
         resume_answer_json: "",
         error_text: "",
         created_at_ms: spec.now_ms,
-    })?
-    Store.update_run_head(spec.run_id, .Paused, spec.next_rev, spec.node_id, spec.now_ms)?
+    }
+    Store.commit_step(spec.run_id, .Paused, spec.next_rev, spec.node_id, spec.now_ms, ck)?
     let st = decode_state<S>(spec.state_json)?
     .Paused {
         run_id: spec.run_id.clone(),
@@ -209,10 +208,10 @@ priv fn apply_decision<S: std.Json>(
     key: str,
     decision: StepDecision,
     now_ms: i64,
-) -> Option<RunResult<S>> needs { Store, std.sys.Random } fails { GraphError } {
+) -> Option<RunResult<S>> needs { Store } fails { GraphError } {
     match decision {
         .Advance { from_node, next_node, branch, state_json, .. } => {
-            Store.append_checkpoint(CheckpointRecord {
+            let ck = CheckpointRecord {
                 run_id: run_id.clone(),
                 revision: next_rev,
                 parent_run_id: run_id.clone(),
@@ -229,12 +228,12 @@ priv fn apply_decision<S: std.Json>(
                 resume_answer_json: "",
                 error_text: "",
                 created_at_ms: now_ms,
-            })?
-            Store.update_run_head(run_id, .Running, next_rev, next_node, now_ms)?
+            }
+            Store.commit_step(run_id, .Running, next_rev, next_node, now_ms, ck)?
             .None
         }
         .Complete { from_node, state_json, .. } => {
-            Store.append_checkpoint(CheckpointRecord {
+            let ck = CheckpointRecord {
                 run_id: run_id.clone(),
                 revision: next_rev,
                 parent_run_id: run_id.clone(),
@@ -251,8 +250,8 @@ priv fn apply_decision<S: std.Json>(
                 resume_answer_json: "",
                 error_text: "",
                 created_at_ms: now_ms,
-            })?
-            Store.update_run_head(run_id, .Completed, next_rev, END, now_ms)?
+            }
+            Store.commit_step(run_id, .Completed, next_rev, END, now_ms, ck)?
             let st = decode_state<S>(state_json)?
             .Some(.Completed { run_id: run_id.clone(), revision: next_rev, state: st })
         }
@@ -299,7 +298,7 @@ priv fn drive_run<S: std.Json>(
     max_steps: u64,
     now_ms: i64,
     handler: fn(StepCtx, S) -> StepOutcome<S>,
-) -> RunResult<S> needs { Store, std.sys.Random } fails { GraphError } {
+) -> RunResult<S> needs { Store } fails { GraphError } {
     let steps_taken: u64 = 0
     loop {
         let .Some(latest) = Store.load_latest_checkpoint(run_id)? else {
@@ -370,14 +369,14 @@ pub fn start<S: std.Json>(
     initial: S,
     handler: fn(StepCtx, S) -> StepOutcome<S>,
     options: RunOptions = RunOptions {},
-) -> RunResult<S> needs { Store, std.sys.Random, std.sys.Clock } fails { GraphError } {
+) -> RunResult<S> needs { Store } fails { GraphError } {
     if Store.load_run(run_id)? is .Some(_) {
         fail GraphError { kind: .RunExists, message: "run '$run_id' already exists" }
     }
     let first_node = g.resolve_next(START)?
     let now_ms = resolve_now_ms(options.now_ms)
     let init_json = std.json.encode<S>(initial)
-    Store.insert_run(RunRecord {
+    let init_run = RunRecord {
         id: run_id.clone(),
         graph_name: g.name.clone(),
         status: .Running,
@@ -387,8 +386,8 @@ pub fn start<S: std.Json>(
         parent_revision: -1,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
-    })?
-    Store.append_checkpoint(CheckpointRecord {
+    }
+    let init_ck = CheckpointRecord {
         run_id: run_id.clone(),
         revision: 0,
         parent_run_id: "",
@@ -405,7 +404,8 @@ pub fn start<S: std.Json>(
         resume_answer_json: "",
         error_text: "",
         created_at_ms: now_ms,
-    })?
+    }
+    Store.commit_new_run(init_run, init_ck)?
     drive_run<S>(g, run_id, options.max_steps, now_ms, handler)?
 }
 
@@ -417,7 +417,7 @@ pub fn resume<S: std.Json>(
     answer_json: str,
     handler: fn(StepCtx, S) -> StepOutcome<S>,
     options: RunOptions = RunOptions {},
-) -> RunResult<S> needs { Store, std.sys.Random, std.sys.Clock } fails { GraphError } {
+) -> RunResult<S> needs { Store } fails { GraphError } {
     let .Some(run) = Store.load_run(run_id)? else {
         fail GraphError { kind: .RunNotFound, message: "run '$run_id' not found" }
     }
@@ -456,7 +456,7 @@ pub fn continue_run<S: std.Json>(
     run_id: str,
     handler: fn(StepCtx, S) -> StepOutcome<S>,
     options: RunOptions = RunOptions {},
-) -> RunResult<S> needs { Store, std.sys.Random, std.sys.Clock } fails { GraphError } {
+) -> RunResult<S> needs { Store } fails { GraphError } {
     let .Some(run) = Store.load_run(run_id)? else {
         fail GraphError { kind: .RunNotFound, message: "run '$run_id' not found" }
     }
@@ -529,7 +529,7 @@ priv fn apply_time_travel(
     target_revision: i64,
     mode: TimeTravelMode,
     opts: RawTimeTravelOptions,
-) -> TimeTravelPlan needs { Store, std.sys.Clock } fails { GraphError } {
+) -> TimeTravelPlan needs { Store } fails { GraphError } {
     let checked = validate_boundary(run_id, target_revision, opts.policy)?
     let target_exists = match mode {
         .Fork { new_run_id } => Store.load_run(new_run_id.trim())? is .Some(_)
@@ -550,12 +550,17 @@ priv fn apply_time_travel(
         },
         now_ms,
     )?
-    if plan.new_run is .Some(nr) {
-        Store.insert_run(nr)?
-    }
-    Store.append_checkpoint(plan.checkpoint.dup())?
-    if plan.head_update is .Some(upd) {
-        Store.update_run_head(upd.run_id, upd.status, upd.current_revision, upd.current_node, upd.updated_at_ms)?
+    match (plan.new_run, plan.head_update) {
+        (.Some(nr), _) => Store.commit_new_run(nr, plan.checkpoint.dup())?
+        (.None, .Some(upd)) => Store.commit_step(
+            upd.run_id,
+            upd.status,
+            upd.current_revision,
+            upd.current_node,
+            upd.updated_at_ms,
+            plan.checkpoint.dup(),
+        )?
+        (.None, .None) => Store.append_checkpoint(plan.checkpoint.dup())?
     }
     plan
 }
@@ -565,7 +570,7 @@ pub fn revert_raw(
     run_id: str,
     target_revision: i64,
     options: RawTimeTravelOptions = RawTimeTravelOptions {},
-) -> TimeTravelPlan needs { Store, std.sys.Clock } fails { GraphError } {
+) -> TimeTravelPlan needs { Store } fails { GraphError } {
     apply_time_travel(run_id, target_revision, .RevertInPlace, options)?
 }
 
@@ -575,7 +580,7 @@ pub fn fork_raw(
     target_revision: i64,
     new_run_id: str,
     options: RawTimeTravelOptions = RawTimeTravelOptions {},
-) -> TimeTravelPlan needs { Store, std.sys.Clock } fails { GraphError } {
+) -> TimeTravelPlan needs { Store } fails { GraphError } {
     apply_time_travel(source_run_id, target_revision, .Fork { new_run_id: new_run_id.clone() }, options)?
 }
 
@@ -596,7 +601,7 @@ pub fn revert<S: std.Json>(
     run_id: str,
     target_revision: i64,
     options: TypedTimeTravelOptions<S>,
-) -> TypedTimeTravelResult<S> needs { Store, std.sys.Clock } fails { GraphError } {
+) -> TypedTimeTravelResult<S> needs { Store } fails { GraphError } {
     let raw_override: Option<str> = match options.override_state {
         .Some(st) => .Some(std.json.encode<S>(st))
         .None => .None
@@ -617,7 +622,7 @@ pub fn fork<S: std.Json>(
     target_revision: i64,
     new_run_id: str,
     options: TypedTimeTravelOptions<S>,
-) -> TypedTimeTravelResult<S> needs { Store, std.sys.Clock } fails { GraphError } {
+) -> TypedTimeTravelResult<S> needs { Store } fails { GraphError } {
     let raw_override: Option<str> = match options.override_state {
         .Some(st) => .Some(std.json.encode<S>(st))
         .None => .None

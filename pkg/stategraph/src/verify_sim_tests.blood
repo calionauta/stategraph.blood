@@ -1,0 +1,171 @@
+namespace stategraph.tests
+
+@derive(Copy, std.Json, Eq, Show)
+priv struct SimState {
+    turns: i64,
+    target_turns: i64,
+    approved: bool,
+}
+
+priv fn sim_graph() -> stategraph.CompiledGraph fails { stategraph.GraphError } {
+    stategraph.Graph.new("sim_loop")
+        .node("work", "Work")
+        .node("check", "Check", ["again", "pause_now", "done"])
+        .edge(stategraph.START, "work")
+        .edge("work", "check")
+        .branch("check", "again", "work")
+        .branch("check", "pause_now", "check")
+        .branch("check", "done", stategraph.END)
+        .compile()?
+}
+
+priv fn sim_handler(ctx: stategraph.StepCtx, s: SimState) -> stategraph.StepOutcome<SimState> {
+    if ctx.node_id == "work" {
+        return .Next { state: SimState { turns: s.turns + 1, target_turns: s.target_turns, approved: s.approved } }
+    }
+    if ctx.node_id == "check" {
+        if s.turns < s.target_turns {
+            return .Next { state: s, branch: "again" }
+        }
+        if !s.approved && ctx.resume_answer is .None {
+            return .Pause { state: s, reason: "approval" }
+        }
+        return .Next { state: SimState { turns: s.turns, target_turns: s.target_turns, approved: true }, branch: "done" }
+    }
+    .Done { state: s }
+}
+
+priv fn verify_monotonic_revisions(hist: Vec<stategraph.Checkpoint<SimState>>) -> bool {
+    for i in 0..hist.len() {
+        if hist[i].revision != i.to_i64() {
+            return false
+        }
+    }
+    true
+}
+
+test "verify property: randomized cyclic pause/resume/fork/revert invariants over pure InMemoryStore" {
+    let g = sim_graph()?
+    verify.property(seed: 20260429, trials: 250) { mut t =>
+        let target_turns = 1 + t.uint_span(0u64, 5u64).to_i64()
+        let start_approved = t.pick(2u64) == 1u64
+        let do_wrong_tok = t.pick(2u64) == 1u64
+        let do_fork = t.pick(2u64) == 1u64
+        let do_revert = t.pick(2u64) == 1u64
+        provide { stategraph.InMemoryStore } {
+            let init = SimState { turns: 0, target_turns, approved: start_approved }
+            let r1 = try stategraph.start<SimState>(g, "r1", init, sim_handler, stategraph.RunOptions { max_steps: 40, now_ms: .Some(1_000) })
+            let .Ok(res1) = r1 else { return false }
+
+            let final_res = match res1 {
+                .Completed { state, .. } => {
+                    if !start_approved || state.turns != target_turns { return false }
+                    res1
+                }
+                .Paused { pause_token, state, .. } => {
+                    if start_approved || state.turns != target_turns { return false }
+                    if do_wrong_tok {
+                        let bad = try stategraph.resume<SimState>(g, "r1", "wrong-token", "{}", sim_handler, stategraph.RunOptions { now_ms: .Some(1_010) })
+                        if !(bad is .Err(stategraph.GraphError { kind: .PauseTokenMismatch, .. })) { return false }
+                    }
+                    let resumed = try stategraph.resume<SimState>(g, "r1", pause_token.clone(), "{\"ok\":true}", sim_handler, stategraph.RunOptions { now_ms: .Some(1_020) })
+                    let .Ok(r2) = resumed else { return false }
+                    // Token must be strictly single-use: once consumed, the run is no longer paused with that token.
+                    let replay = try stategraph.resume<SimState>(g, "r1", pause_token, "{}", sim_handler, stategraph.RunOptions { now_ms: .Some(1_030) })
+                    if !(replay is .Err(stategraph.GraphError { kind: .NotPaused, .. }) || replay is .Err(stategraph.GraphError { kind: .PauseTokenMismatch, .. })) { return false }
+                    r2
+                }
+            }
+            if !(final_res is .Completed { state, .. } && state.approved && state.turns == target_turns) {
+                return false
+            }
+
+            let h_res = try stategraph.history<SimState>("r1")
+            let .Ok(hist) = h_res else { return false }
+            if hist.len() < 2 || !verify_monotonic_revisions(hist) { return false }
+
+            if do_fork {
+                let fk_rev = t.uint_span(0u64, hist.len() - 1).to_i64()
+                let is_paused_target = hist[fk_rev.to_u64()].status is .Paused
+                let fk = try stategraph.fork<SimState>("r1", fk_rev, "r2", stategraph.TypedTimeTravelOptions {
+                    policy: stategraph.BoundaryPolicy.migration(),
+                    now_ms: .Some(2_000),
+                })
+                if is_paused_target {
+                    if !(fk is .Err(stategraph.GraphError { kind: .AlreadyPaused, .. })) { return false }
+                } else {
+                    let .Ok(fk_ok) = fk else { return false }
+                    if !fk_ok.forked || fk_ok.active_run_id != "r2" || fk_ok.active_revision != 0 { return false }
+                    let lin_res = try stategraph.inspect_lineage("r2")
+                    let .Ok(lin) = lin_res else { return false }
+                    if lin.root_run_id != "r1" || lin.fork_depth != 1 { return false }
+                }
+            }
+
+            if do_revert {
+                let rv_rev = t.uint_span(0u64, hist.len() - 2).to_i64()
+                let is_paused_target = hist[rv_rev.to_u64()].status is .Paused
+                let rv = try stategraph.revert<SimState>("r1", rv_rev, stategraph.TypedTimeTravelOptions {
+                    policy: stategraph.BoundaryPolicy.strict(),
+                    now_ms: .Some(3_000),
+                })
+                if is_paused_target {
+                    if !(rv is .Err(stategraph.GraphError { kind: .AlreadyPaused, .. })) { return false }
+                } else {
+                    let .Ok(rv_ok) = rv else { return false }
+                    if rv_ok.forked || rv_ok.active_revision != hist.len().to_i64() { return false }
+                    let h2 = try stategraph.history<SimState>("r1")
+                    let .Ok(hist2) = h2 else { return false }
+                    if hist2.len() != hist.len() + 1 || !verify_monotonic_revisions(hist2) { return false }
+                }
+            }
+            true
+        }
+    }
+}
+
+test "pure FaultyStore proves atomic rollback leaves zero partial state on commit_step failure" {
+    let g = sim_graph()?
+    let fail_next = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move fail_next)
+
+    provide { stategraph.InMemoryStore } {
+        let share = std.sync.Shared.share(fail_next)
+        provide { stategraph.FaultyStore(move share) } {
+            let init = SimState { turns: 0, target_turns: 2, approved: true }
+            let paused_or_fault: bool = try {
+                std.sync.Shared.with(fail_next, { f => f.store(true, std.sync.Ordering.Release) })
+                let _ = stategraph.start<SimState>(g, "f1", init, sim_handler, stategraph.RunOptions { now_ms: .Some(1_000) })?
+                false
+            } catch {
+                stategraph.GraphError { kind: .StorageError, .. } => true
+                stategraph.GraphError { .. } => false
+            }
+            assert paused_or_fault
+            // Run must not exist at all when initial commit_new_run fails.
+            assert stategraph.Store.load_run("f1")? is .None
+            assert stategraph.Store.list_checkpoints("f1")?.is_empty()
+
+            // Normal run succeeds after fault clears.
+            let done = stategraph.start<SimState>(g, "f1", init, sim_handler, stategraph.RunOptions { now_ms: .Some(1_100) })?
+            assert done is .Completed { state, .. } && state.turns == 2 && state.approved
+        }
+    }
+}
+
+test "Graph.validate_all reports all errors at once with code() and hint()" {
+    let broken = stategraph.Graph.new("")
+        .node("a")
+        .node("a")
+        .edge("a", "missing")
+    let errs = broken.validate_all()
+    assert errs.len() >= 3
+    for e in errs {
+        assert !e.code().is_empty()
+        assert !e.hint().is_empty()
+    }
+    let valid = sim_graph()?
+    let _ = valid
+    assert stategraph.SCHEMA_VERSION == 1
+    assert stategraph.migrations().len() == 1
+}

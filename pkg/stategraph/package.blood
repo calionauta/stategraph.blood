@@ -1,0 +1,10 @@
+Package {
+    name: "stategraph"
+    version: "0.2.0"
+    caps: []
+    test_caps: []
+    deps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

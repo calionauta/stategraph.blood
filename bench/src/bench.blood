@@ -1,0 +1,120 @@
+namespace stategraph_bench
+
+// Pure Sans-I/O micro-benchmarks for graph compilation, stepping, time-travel planning, and lineage.
+
+priv fn sample_graph() -> stategraph.Graph {
+    stategraph.Graph.new("review_turn")
+        .node("draft", "Draft")
+        .node("gate", "Gate", ["refine", "ship"])
+        .node("publish", "Publish", [], true)
+        .edge(stategraph.START, "draft")
+        .edge("draft", "gate")
+        .branch("gate", "refine", "draft")
+        .branch("gate", "ship", "publish")
+        .edge("publish", stategraph.END)
+}
+
+priv fn bench_run(id: str, status: stategraph.RunStatus, rev: i64, node: str) -> stategraph.RunRecord {
+    stategraph.RunRecord {
+        id: id.clone(),
+        graph_name: "review_turn",
+        status,
+        current_revision: rev,
+        current_node: node.clone(),
+        parent_run_id: "",
+        parent_revision: -1,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000 + rev,
+    }
+}
+
+priv fn bench_ck(run_id: str, rev: i64, node: str, next_node: str, status: stategraph.RunStatus) -> stategraph.CheckpointRecord {
+    stategraph.CheckpointRecord {
+        run_id: run_id.clone(),
+        revision: rev,
+        parent_run_id: if rev == 0 { "" } else { run_id.clone() },
+        parent_revision: rev - 1,
+        node_id: node.clone(),
+        next_node_id: next_node.clone(),
+        branch: "",
+        status,
+        step_key: stategraph.step_key(run_id, rev, node),
+        state_json: "{\"count\":2,\"approved\":true}",
+        pause_token: "",
+        pause_reason: "",
+        pause_prompt_json: "",
+        resume_answer_json: "",
+        error_text: "",
+        created_at_ms: 1_000 + rev,
+    }
+}
+
+pub fn bench_compile_graph(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let g = sample_graph()
+        match try g.compile() {
+            .Ok(cg) => acc = acc.wrapping_add(std.text.len(cg.entry_node())),
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_step_pure(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let cg = match try sample_graph().compile() {
+        .Ok(g) => g,
+        .Err(_) => return 0u64,
+    }
+    let cursor = stategraph.StepCursor {
+        node_id: "gate",
+        steps_taken: 1u64,
+        state_json: "{\"count\":2}",
+        skip_pause_once: true,
+    }
+    while b.step() {
+        match try stategraph.step(cg, cursor, .Completed { state_json: "{\"count\":3}", branch: "ship" }, 32u64) {
+            .Ok(.Advance { steps_taken, .. }) => acc = acc.wrapping_add(steps_taken),
+            _ => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_plan_time_travel(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let run = bench_run("r1", .Completed, 2, stategraph.END)
+    let ck0 = bench_ck("r1", 0, stategraph.START, "draft", .Running)
+    let ck2 = bench_ck("r1", 2, "publish", stategraph.END, .Completed)
+    while b.step() {
+        match try stategraph.plan_time_travel(
+            run,
+            ck2,
+            ck0,
+            .Fork { new_run_id: "r2" },
+            false,
+            stategraph.TimeTravelOptions { policy: stategraph.BoundaryPolicy.migration() },
+            2_000,
+        ) {
+            .Ok(plan) => acc = acc.wrapping_add(plan.target_revision.to_u64() + 1u64),
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_build_lineage(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let run = bench_run("r1", .Completed, 2, stategraph.END)
+    let cks: Vec<stategraph.CheckpointRecord> = [
+        bench_ck("r1", 0, stategraph.START, "draft", .Running),
+        bench_ck("r1", 1, "draft", "gate", .Running),
+        bench_ck("r1", 2, "publish", stategraph.END, .Completed),
+    ]
+    while b.step() {
+        let lin = stategraph.build_lineage(run, cks, [run.dup()], [3])
+        acc = acc.wrapping_add(lin.revisions.len())
+    }
+    acc
+}

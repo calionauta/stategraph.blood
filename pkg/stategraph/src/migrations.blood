@@ -1,0 +1,57 @@
+namespace stategraph
+
+/// Current schema version for the two StateGraph persistence tables (`sg_runs`, `sg_checkpoints`).
+pub const SCHEMA_VERSION: i64 = 1
+
+/// Single versioned, idempotent DDL migration entry for embedders and `stategraph.sqlite`.
+@derive(Eq, Show)
+pub struct Migration {
+    pub version: i64,
+    pub name: str,
+    pub sql: str,
+}
+
+/// Single DDL source of truth for the two StateGraph SQLite tables.
+/// `PRIMARY KEY (run_id, revision)` already covers `(run_id, revision)` lookups without a duplicate index.
+pub const SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS sg_runs (
+    id TEXT PRIMARY KEY,
+    graph_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    current_revision INTEGER NOT NULL,
+    current_node TEXT NOT NULL,
+    parent_run_id TEXT NOT NULL,
+    parent_revision INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sg_checkpoints (
+    run_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    parent_run_id TEXT NOT NULL,
+    parent_revision INTEGER NOT NULL,
+    node_id TEXT NOT NULL,
+    next_node_id TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    status TEXT NOT NULL,
+    step_key TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    pause_token TEXT NOT NULL,
+    pause_reason TEXT NOT NULL,
+    pause_prompt_json TEXT NOT NULL,
+    resume_answer_json TEXT NOT NULL,
+    error_text TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (run_id, revision)
+);"
+
+/// Return ordered, idempotent StateGraph schema migrations from version 1 to `SCHEMA_VERSION`.
+pub fn migrations() -> Vec<Migration> {
+    [
+        Migration {
+            version: 1,
+            name: "init_stategraph",
+            sql: SCHEMA_SQL,
+        },
+    ]
+}

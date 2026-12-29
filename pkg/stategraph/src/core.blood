@@ -15,39 +15,6 @@ pub const MAX_LINEAGE_DEPTH: i64 = 64
 /// Upper bound on causal checkpoint chain length returned by `build_revision_chain`.
 pub const MAX_CHAIN_LENGTH: i64 = 1024
 
-/// Single DDL source of truth for the two StateGraph SQLite tables and lookup index.
-pub const SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS sg_runs (
-    id TEXT PRIMARY KEY,
-    graph_name TEXT NOT NULL,
-    status TEXT NOT NULL,
-    current_revision INTEGER NOT NULL,
-    current_node TEXT NOT NULL,
-    parent_run_id TEXT NOT NULL,
-    parent_revision INTEGER NOT NULL,
-    created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS sg_checkpoints (
-    run_id TEXT NOT NULL,
-    revision INTEGER NOT NULL,
-    parent_run_id TEXT NOT NULL,
-    parent_revision INTEGER NOT NULL,
-    node_id TEXT NOT NULL,
-    next_node_id TEXT NOT NULL,
-    branch TEXT NOT NULL,
-    status TEXT NOT NULL,
-    step_key TEXT NOT NULL,
-    state_json TEXT NOT NULL,
-    pause_token TEXT NOT NULL,
-    pause_reason TEXT NOT NULL,
-    pause_prompt_json TEXT NOT NULL,
-    resume_answer_json TEXT NOT NULL,
-    error_text TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (run_id, revision)
-);"
-
 /// Lifecycle status of a durable StateGraph run or checkpoint.
 @derive(Copy, Eq, Show, std.Json)
 pub enum RunStatus {
@@ -107,6 +74,46 @@ pub enum GraphErrorKind {
 pub struct GraphError {
     pub kind: GraphErrorKind,
     pub message: str,
+}
+
+/// Stable machine-readable error code for logs, HTTP responses, and AI agents.
+pub fn GraphError.code(e: GraphError) -> str {
+    match e.kind {
+        .Topology => "TOPOLOGY_ERROR"
+        .UnknownNode => "UNKNOWN_NODE"
+        .UnknownBranch => "UNKNOWN_BRANCH"
+        .MaxStepsExceeded => "MAX_STEPS_EXCEEDED"
+        .NotPaused => "NOT_PAUSED"
+        .AlreadyPaused => "ALREADY_PAUSED"
+        .InvalidBoundary => "INVALID_BOUNDARY"
+        .PauseTokenMismatch => "PAUSE_TOKEN_MISMATCH"
+        .RunNotFound => "RUN_NOT_FOUND"
+        .RevisionNotFound => "REVISION_NOT_FOUND"
+        .AlreadyCompleted => "ALREADY_COMPLETED"
+        .RunExists => "RUN_EXISTS"
+        .CodecError => "CODEC_ERROR"
+        .StorageError => "STORAGE_ERROR"
+    }
+}
+
+/// Actionable remediation hint paired with each `GraphErrorKind`.
+pub fn GraphError.hint(e: GraphError) -> str {
+    match e.kind {
+        .Topology => "Verify START/END edges, declared branches, and node reachability (or enable dynamic_jumps())."
+        .UnknownNode => "Declare the target node with Graph.node() before referencing it."
+        .UnknownBranch => "Declare the branch on Graph.node() and connect it with Graph.branch()."
+        .MaxStepsExceeded => "Raise RunOptions.max_steps or add a termination branch toward END."
+        .NotPaused => "Only paused runs accept resume(); use continue_run() for running checkpoints."
+        .AlreadyPaused => "Call resume() with the active single-use pause_token before continuing or reverting."
+        .InvalidBoundary => "Pick an earlier valid revision (or use BoundaryPolicy.migration() if allowed)."
+        .PauseTokenMismatch => "Fetch the latest pause_token from the paused checkpoint; tokens are single-use."
+        .RunNotFound => "Check the run_id or start the run before inspecting or resuming it."
+        .RevisionNotFound => "Call history() or inspect_lineage() to list existing revisions."
+        .AlreadyCompleted => "Fork a new run from a prior revision instead of resuming a completed run."
+        .RunExists => "Choose a unique run_id before calling start() or fork()."
+        .CodecError => "Ensure checkpoint state_json matches the target @derive(std.Json) struct."
+        .StorageError => "Check SQLite file permissions, lock timeouts, and schema migrations."
+    }
 }
 
 /// Persistent run head for typed or raw cyclic StateGraph execution.
@@ -410,6 +417,75 @@ pub fn Graph.compile(g: Graph) -> CompiledGraph fails { GraphError } {
         nodes: move out_nodes,
         edges: move out_edges,
     }
+}
+
+priv fn collect_node_errors(n: NodeSpec, edges: Vec<EdgeSpec>, mut errs: Vec<GraphError>) {
+    let seen_b: Vec<str> = []
+    for b in n.branches {
+        if b.trim().is_empty() || str_contains(seen_b, b) {
+            errs.push(GraphError { kind: .Topology, message: "invalid or duplicate branch '$b' on node '${n.id}'" })
+        } else {
+            seen_b.push(b.clone())
+            if find_edge_target(edges, n.id, b) is .None {
+                errs.push(GraphError { kind: .Topology, message: "missing edge for branch '$b' on node '${n.id}'" })
+            }
+        }
+    }
+    if seen_b.is_empty() && find_edge_target(edges, n.id, "") is .None {
+        errs.push(GraphError { kind: .Topology, message: "missing outgoing edge from node '${n.id}'" })
+    }
+}
+
+priv fn collect_edge_errors(nodes: Vec<NodeSpec>, edges: Vec<EdgeSpec>, all_ids: Vec<str>, mut errs: Vec<GraphError>) {
+    if find_edge_target(edges, START, "") is .None {
+        errs.push(GraphError { kind: .Topology, message: "missing outgoing edge from START" })
+    }
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if !str_contains(all_ids, e.source) || !str_contains(all_ids, e.target) {
+            errs.push(GraphError { kind: .Topology, message: "edge references unknown node '${e.source}' -> '${e.target}'" })
+            continue
+        }
+        if e.source == END || e.target == START {
+            errs.push(GraphError { kind: .Topology, message: "illegal edge '${e.source}' -> '${e.target}'" })
+        }
+        if (try validate_edge_branch(nodes, e)) is .Err(err) {
+            errs.push(err)
+        }
+        for j in 0..i {
+            let prev = edges[j]
+            if prev.source == e.source && prev.branch == e.branch {
+                errs.push(GraphError { kind: .Topology, message: "ambiguous duplicate edge from '${e.source}' on branch '${e.branch}'" })
+            }
+        }
+    }
+}
+
+/// Validate graph topology and return all detected errors in one pass (empty means valid).
+/// Use `compile()` when fail-fast compilation into `CompiledGraph` is preferred.
+pub fn Graph.validate_all(g: Graph) -> Vec<GraphError> {
+    let errs: Vec<GraphError> = []
+    if g.name.trim().is_empty() {
+        errs.push(GraphError { kind: .Topology, message: "graph name must not be empty" })
+    }
+    if g.nodes.is_empty() {
+        errs.push(GraphError { kind: .Topology, message: "graph requires at least one node" })
+        return errs
+    }
+    let all_ids: Vec<str> = [START.clone(), END.clone()]
+    for n in g.nodes {
+        if n.id.trim().is_empty() || str_contains(all_ids, n.id) {
+            errs.push(GraphError { kind: .Topology, message: "invalid or duplicate node id '${n.id}'" })
+        } else {
+            all_ids.push(n.id.clone())
+        }
+        collect_node_errors(n, g.edges, mut errs)
+    }
+    collect_edge_errors(g.nodes, g.edges, all_ids, mut errs)
+    if (try validate_reachability(g.edges, all_ids, g.allow_dynamic_jumps)) is .Err(err) {
+        errs.push(err)
+    }
+    errs
 }
 
 /// Return the entry node ID targeted by `START`.

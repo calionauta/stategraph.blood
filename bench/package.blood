@@ -1,0 +1,7 @@
+Package {
+    name: "stategraph_bench"
+    version: "0.2.0"
+    deps: [
+        Dep { name: "stategraph", caps: [] }
+    ]
+}
