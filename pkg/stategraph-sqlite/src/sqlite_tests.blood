@@ -156,3 +156,54 @@ test "sqlite runner executes cycles, pause/resume CAS, atomic commits, revert, f
         }
     }
 }
+
+test "sqlite RNG is seeded on open and binary snapshots round-trip via SqliteStoreFromBytes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("stategraph-sqlite-snap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.r#test.TempDir.join(dir, "sg-snap.db")?
+        let g = build_review_graph()?
+        let init = TurnState { count: 0, approved: false, note: "" }
+
+        let tok = provide { stategraph.sqlite.SqliteStore(db_path) } {
+            let r1 = stategraph.start<TurnState>(g, "snap-1", init, review_handler, stategraph.RunOptions { max_steps: 20, now_ms: .Some(1_000) })?
+            match r1 {
+                .Paused { node_id, pause_token, .. } => {
+                    assert node_id == "gate"
+                    pause_token
+                }
+                .Completed { .. } => fail stategraph.GraphError { kind: .Topology, message: "expected pause" }
+            }
+        }
+
+        // Verify SELECT random() succeeds after seeding (would fail UnseededRandom under Blood 0.0.27+).
+        let key = try { std.crypto.SipKey.random()? } catch { _ => fail bsqlite.Error.Corrupt }
+        let raw_db = bsqlite.Database.open_rw_with_key(db_path, key)?
+        defer bsqlite.Database.close(move raw_db)
+        raw_db.seed_random()?
+        let rand_rows = raw_db.query_params("SELECT random()", [])?
+        assert !rand_rows.is_empty()
+
+        let image = stategraph.sqlite.export_sqlite_bytes(db_path)?
+        assert !image.is_empty()
+
+        provide { stategraph.sqlite.SqliteStoreFromBytes(move image) } {
+            let paused_run = stategraph.Store.load_run("snap-1")?
+            assert paused_run is .Some(r) && r.status is .Paused
+            let r2 = stategraph.resume<TurnState>(g, "snap-1", tok, "{\"ok\":true}", review_handler, stategraph.RunOptions { now_ms: .Some(1_100) })?
+            let tok2 = match r2 {
+                .Paused { node_id, pause_token, .. } => {
+                    assert node_id == "publish"
+                    pause_token
+                }
+                .Completed { .. } => fail stategraph.GraphError { kind: .Topology, message: "expected publish pause" }
+            }
+            let r3 = stategraph.resume<TurnState>(g, "snap-1", tok2, "{\"go\":true}", review_handler)?
+            assert r3 is .Completed { state, .. } && state.approved && state.note == "published"
+            let lin = stategraph.inspect_lineage("snap-1")?
+            assert lin.root_run_id == "snap-1" && lin.status is .Completed
+            assert stategraph.history<TurnState>("snap-1")?.len() >= 7
+        }
+    }
+}
+

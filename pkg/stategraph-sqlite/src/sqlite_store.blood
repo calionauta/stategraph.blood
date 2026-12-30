@@ -82,6 +82,7 @@ priv fn sg_open(path: str) -> std.sync.Shared<std.sync.Mutex<SgDbHandle>> needs 
     let key = try { std.crypto.SipKey.random()? } catch { _ => fail bsqlite.Error.Corrupt }
     let db = bsqlite.Database.open_rw_with_key(path, key)?
     errdefer bsqlite.Database.close(move db)
+    db.seed_random()?
     db.set_busy_timeout(std.time.millis(5000))
     if path != ":memory:" {
         let _ = db.exec("PRAGMA journal_mode = WAL")?
@@ -89,6 +90,24 @@ priv fn sg_open(path: str) -> std.sync.Shared<std.sync.Mutex<SgDbHandle>> needs 
     }
     apply_migrations(mut db)?
     std.sync.Shared.new_mutex<SgDbHandle>(SgDbHandle { db: move db })
+}
+
+priv fn sg_open_bytes(move image: Vec<u8>) -> std.sync.Shared<std.sync.Mutex<SgDbHandle>> needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let key = try { std.crypto.SipKey.random()? } catch { _ => fail bsqlite.Error.Corrupt }
+    let db = bsqlite.Database.open_memory_with_key(image.view_of(), .Exclusive, key)?
+    errdefer bsqlite.Database.close(move db)
+    db.seed_random()?
+    apply_migrations(mut db)?
+    std.sync.Shared.new_mutex<SgDbHandle>(SgDbHandle { db: move db })
+}
+
+/// Export a complete SQLite database file as raw bytes using `bsqlite.Database.export_bytes()`.
+pub fn export_sqlite_bytes(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let key = try { std.crypto.SipKey.random()? } catch { _ => fail bsqlite.Error.Corrupt }
+    let db = bsqlite.Database.open_rw_with_key(path, key)?
+    defer bsqlite.Database.close(move db)
+    db.seed_random()?
+    db.export_bytes()?
 }
 
 priv fn sg_close(move h: std.sync.Shared<std.sync.Mutex<SgDbHandle>>) needs { std.sys.Fs } {
@@ -147,205 +166,249 @@ priv const UPDATE_RUN_HEAD_SQL: str = "UPDATE sg_runs SET status = ?, current_re
 
 priv const SELECT_CHECKPOINT_COLS: str = "run_id, revision, parent_run_id, parent_revision, node_id, next_node_id, branch, status, step_key, state_json, pause_token, pause_reason, pause_prompt_json, resume_answer_json, error_text, created_at_ms"
 
-/// Shareable pure-Blood SQLite store backed by `bsqlite` (WAL mode on disk files).
-/// Applies `stategraph.migrations()` automatically and executes multi-row transitions atomically.
-pub layer SqliteStore(path: str): stategraph.Store needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
-    let handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>> = sg_open(path)?
-    defer sg_close(move handle)
+priv fn sg_insert_run(handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>, rec: stategraph.RunRecord) needs { std.sys.Fs } fails { stategraph.GraphError } {
+    let res = std.sync.Shared.with_mutex(handle, { mut st =>
+        let params = run_params(rec)
+        try st.db.exec_params(INSERT_RUN_SQL, params.view_of())
+    })
+    if res is .Err(e) { fail storage_err("insert_run: ${bsqlite.error_text(e)}") }
+}
 
-    fn now_ms() -> i64 {
-        std.sys.Clock.wall().ns / 1_000_000
-    }
+priv fn sg_load_run(handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>, run_id: str) -> Option<stategraph.RunRecord> needs { std.sys.Fs } fails { stategraph.GraphError } {
+    let res: Result<Option<stategraph.RunRecord>, stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(run_id)]
+        match (try st.db.query_params("SELECT id, graph_name, status, current_revision, current_node, parent_run_id, parent_revision, created_at_ms, updated_at_ms FROM sg_runs WHERE id = ?", params.view_of())) {
+            .Ok(rows) => if rows.is_empty() { Result.Ok(Option.None) } else { Result.Ok(Option.Some(row_to_run(rows, 0))) }
+            .Err(e) => Result.Err(storage_err("load_run: ${bsqlite.error_text(e)}"))
+        }
+    })
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
 
-    fn next_pause_token() -> str {
-        let raw: Vec<u8> = std.sys.Random.bytes(32) ?? []
-        std.text.to_hex(raw)
-    }
+priv fn sg_update_run_head(handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>, run_id: str, status: stategraph.RunStatus, current_revision: i64, current_node: str, now_ms: i64) needs { std.sys.Fs } fails { stategraph.GraphError } {
+    let res = std.sync.Shared.with_mutex(handle, { mut st =>
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(status.as_str()),
+            .Int(current_revision),
+            bsqlite.OwnedVal.text(current_node),
+            .Int(now_ms),
+            bsqlite.OwnedVal.text(run_id),
+        ]
+        try st.db.exec_params(UPDATE_RUN_HEAD_SQL, params.view_of())
+    })
+    if res is .Err(e) { fail storage_err("update_run_head: ${bsqlite.error_text(e)}") }
+}
 
-    fn insert_run(rec: stategraph.RunRecord) fails { stategraph.GraphError } {
-        let res = std.sync.Shared.with_mutex(handle, { mut st =>
-            let params = run_params(rec)
-            try st.db.exec_params(INSERT_RUN_SQL, params.view_of())
-        })
-        if res is .Err(e) { fail storage_err("insert_run: ${bsqlite.error_text(e)}") }
-    }
+priv fn sg_append_checkpoint(handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>, rec: stategraph.CheckpointRecord) needs { std.sys.Fs } fails { stategraph.GraphError } {
+    let res = std.sync.Shared.with_mutex(handle, { mut st =>
+        let params = checkpoint_params(rec)
+        try st.db.exec_params(INSERT_CHECKPOINT_SQL, params.view_of())
+    })
+    if res is .Err(e) { fail storage_err("append_checkpoint: ${bsqlite.error_text(e)}") }
+}
 
-    fn load_run(run_id: str) -> Option<stategraph.RunRecord> fails { stategraph.GraphError } {
-        let res: Result<Option<stategraph.RunRecord>, stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
-            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(run_id)]
-            match (try st.db.query_params("SELECT id, graph_name, status, current_revision, current_node, parent_run_id, parent_revision, created_at_ms, updated_at_ms FROM sg_runs WHERE id = ?", params.view_of())) {
-                .Ok(rows) => if rows.is_empty() { Result.Ok(Option.None) } else { Result.Ok(Option.Some(row_to_run(rows, 0))) }
-                .Err(e) => Result.Err(storage_err("load_run: ${bsqlite.error_text(e)}"))
+priv fn sg_commit_new_run(handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>, run: stategraph.RunRecord, checkpoint: stategraph.CheckpointRecord) needs { std.sys.Fs } fails { stategraph.GraphError } {
+    let res: Result<(), stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
+        try {
+            let _ = st.db.exec("BEGIN IMMEDIATE")?
+            let rp = run_params(run)
+            let _ = st.db.exec_params(INSERT_RUN_SQL, rp.view_of())?
+            let cp = checkpoint_params(checkpoint)
+            let _ = st.db.exec_params(INSERT_CHECKPOINT_SQL, cp.view_of())?
+            let _ = st.db.exec("COMMIT")?
+            Result.Ok(())
+        } catch {
+            e => {
+                rollback_quiet(mut st.db)
+                Result.Err(storage_err("commit_new_run: ${bsqlite.error_text(e)}"))
             }
-        })
-        match res { .Ok(v) => v, .Err(e) => fail e }
-    }
+        }
+    })
+    if res is .Err(e) { fail e }
+}
 
-    fn update_run_head(run_id: str, status: stategraph.RunStatus, current_revision: i64, current_node: str, now_ms: i64) fails { stategraph.GraphError } {
-        let res = std.sync.Shared.with_mutex(handle, { mut st =>
-            let params: Vec<bsqlite.OwnedVal> = [
+priv fn sg_commit_step(
+    handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>,
+    run_id: str,
+    status: stategraph.RunStatus,
+    current_revision: i64,
+    current_node: str,
+    now_ms: i64,
+    checkpoint: stategraph.CheckpointRecord,
+) needs { std.sys.Fs } fails { stategraph.GraphError } {
+    let res: Result<(), stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
+        try {
+            let _ = st.db.exec("BEGIN IMMEDIATE")?
+            let cp = checkpoint_params(checkpoint)
+            let _ = st.db.exec_params(INSERT_CHECKPOINT_SQL, cp.view_of())?
+            let up: Vec<bsqlite.OwnedVal> = [
                 bsqlite.OwnedVal.text(status.as_str()),
                 .Int(current_revision),
                 bsqlite.OwnedVal.text(current_node),
                 .Int(now_ms),
                 bsqlite.OwnedVal.text(run_id),
             ]
-            try st.db.exec_params(UPDATE_RUN_HEAD_SQL, params.view_of())
-        })
-        if res is .Err(e) { fail storage_err("update_run_head: ${bsqlite.error_text(e)}") }
-    }
-
-    fn append_checkpoint(rec: stategraph.CheckpointRecord) fails { stategraph.GraphError } {
-        let res = std.sync.Shared.with_mutex(handle, { mut st =>
-            let params = checkpoint_params(rec)
-            try st.db.exec_params(INSERT_CHECKPOINT_SQL, params.view_of())
-        })
-        if res is .Err(e) { fail storage_err("append_checkpoint: ${bsqlite.error_text(e)}") }
-    }
-
-    fn commit_new_run(run: stategraph.RunRecord, checkpoint: stategraph.CheckpointRecord) fails { stategraph.GraphError } {
-        let res: Result<(), stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
-            try {
-                let _ = st.db.exec("BEGIN IMMEDIATE")?
-                let rp = run_params(run)
-                let _ = st.db.exec_params(INSERT_RUN_SQL, rp.view_of())?
-                let cp = checkpoint_params(checkpoint)
-                let _ = st.db.exec_params(INSERT_CHECKPOINT_SQL, cp.view_of())?
-                let _ = st.db.exec("COMMIT")?
-                Result.Ok(())
-            } catch {
-                e => {
-                    rollback_quiet(mut st.db)
-                    Result.Err(storage_err("commit_new_run: ${bsqlite.error_text(e)}"))
-                }
+            let _ = st.db.exec_params(UPDATE_RUN_HEAD_SQL, up.view_of())?
+            let _ = st.db.exec("COMMIT")?
+            Result.Ok(())
+        } catch {
+            e => {
+                rollback_quiet(mut st.db)
+                Result.Err(storage_err("commit_step: ${bsqlite.error_text(e)}"))
             }
-        })
-        if res is .Err(e) { fail e }
-    }
+        }
+    })
+    if res is .Err(e) { fail e }
+}
 
-    fn commit_step(
-        run_id: str,
-        status: stategraph.RunStatus,
-        current_revision: i64,
-        current_node: str,
-        now_ms: i64,
-        checkpoint: stategraph.CheckpointRecord,
-    ) fails { stategraph.GraphError } {
-        let res: Result<(), stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
-            try {
-                let _ = st.db.exec("BEGIN IMMEDIATE")?
-                let cp = checkpoint_params(checkpoint)
-                let _ = st.db.exec_params(INSERT_CHECKPOINT_SQL, cp.view_of())?
-                let up: Vec<bsqlite.OwnedVal> = [
-                    bsqlite.OwnedVal.text(status.as_str()),
-                    .Int(current_revision),
-                    bsqlite.OwnedVal.text(current_node),
-                    .Int(now_ms),
-                    bsqlite.OwnedVal.text(run_id),
-                ]
-                let _ = st.db.exec_params(UPDATE_RUN_HEAD_SQL, up.view_of())?
-                let _ = st.db.exec("COMMIT")?
-                Result.Ok(())
-            } catch {
-                e => {
-                    rollback_quiet(mut st.db)
-                    Result.Err(storage_err("commit_step: ${bsqlite.error_text(e)}"))
-                }
-            }
-        })
-        if res is .Err(e) { fail e }
-    }
+priv fn sg_load_checkpoint(handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>, run_id: str, revision: i64) -> Option<stategraph.CheckpointRecord> needs { std.sys.Fs } fails { stategraph.GraphError } {
+    let res: Result<Option<stategraph.CheckpointRecord>, stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(run_id), .Int(revision)]
+        match (try st.db.query_params("SELECT $SELECT_CHECKPOINT_COLS FROM sg_checkpoints WHERE run_id = ? AND revision = ?", params.view_of())) {
+            .Ok(rows) => if rows.is_empty() { Result.Ok(Option.None) } else { Result.Ok(Option.Some(row_to_checkpoint(rows, 0))) }
+            .Err(e) => Result.Err(storage_err("load_checkpoint: ${bsqlite.error_text(e)}"))
+        }
+    })
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
 
-    fn load_checkpoint(run_id: str, revision: i64) -> Option<stategraph.CheckpointRecord> fails { stategraph.GraphError } {
-        let res: Result<Option<stategraph.CheckpointRecord>, stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
-            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(run_id), .Int(revision)]
-            match (try st.db.query_params("SELECT $SELECT_CHECKPOINT_COLS FROM sg_checkpoints WHERE run_id = ? AND revision = ?", params.view_of())) {
-                .Ok(rows) => if rows.is_empty() { Result.Ok(Option.None) } else { Result.Ok(Option.Some(row_to_checkpoint(rows, 0))) }
-                .Err(e) => Result.Err(storage_err("load_checkpoint: ${bsqlite.error_text(e)}"))
-            }
-        })
-        match res { .Ok(v) => v, .Err(e) => fail e }
-    }
+priv fn sg_load_latest_checkpoint(handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>, run_id: str) -> Option<stategraph.CheckpointRecord> needs { std.sys.Fs } fails { stategraph.GraphError } {
+    let res: Result<Option<stategraph.CheckpointRecord>, stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(run_id)]
+        match (try st.db.query_params("SELECT $SELECT_CHECKPOINT_COLS FROM sg_checkpoints WHERE run_id = ? ORDER BY revision DESC LIMIT 1", params.view_of())) {
+            .Ok(rows) => if rows.is_empty() { Result.Ok(Option.None) } else { Result.Ok(Option.Some(row_to_checkpoint(rows, 0))) }
+            .Err(e) => Result.Err(storage_err("load_latest_checkpoint: ${bsqlite.error_text(e)}"))
+        }
+    })
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
 
-    fn load_latest_checkpoint(run_id: str) -> Option<stategraph.CheckpointRecord> fails { stategraph.GraphError } {
-        let res: Result<Option<stategraph.CheckpointRecord>, stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
-            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(run_id)]
-            match (try st.db.query_params("SELECT $SELECT_CHECKPOINT_COLS FROM sg_checkpoints WHERE run_id = ? ORDER BY revision DESC LIMIT 1", params.view_of())) {
-                .Ok(rows) => if rows.is_empty() { Result.Ok(Option.None) } else { Result.Ok(Option.Some(row_to_checkpoint(rows, 0))) }
-                .Err(e) => Result.Err(storage_err("load_latest_checkpoint: ${bsqlite.error_text(e)}"))
+priv fn sg_list_checkpoints(handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>, run_id: str) -> Vec<stategraph.CheckpointRecord> needs { std.sys.Fs } fails { stategraph.GraphError } {
+    let res: Result<Vec<stategraph.CheckpointRecord>, stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(run_id)]
+        match (try st.db.query_params("SELECT $SELECT_CHECKPOINT_COLS FROM sg_checkpoints WHERE run_id = ? ORDER BY revision ASC", params.view_of())) {
+            .Ok(rows) => {
+                let out: Vec<stategraph.CheckpointRecord> = []
+                let n = rows.len()
+                for i in 0..n { out.push(row_to_checkpoint(rows, i)) }
+                Result.Ok(out)
             }
-        })
-        match res { .Ok(v) => v, .Err(e) => fail e }
-    }
+            .Err(e) => Result.Err(storage_err("list_checkpoints: ${bsqlite.error_text(e)}"))
+        }
+    })
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
 
-    fn list_checkpoints(run_id: str) -> Vec<stategraph.CheckpointRecord> fails { stategraph.GraphError } {
-        let res: Result<Vec<stategraph.CheckpointRecord>, stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
-            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(run_id)]
-            match (try st.db.query_params("SELECT $SELECT_CHECKPOINT_COLS FROM sg_checkpoints WHERE run_id = ? ORDER BY revision ASC", params.view_of())) {
-                .Ok(rows) => {
-                    let out: Vec<stategraph.CheckpointRecord> = []
-                    let n = rows.len()
-                    for i in 0..n { out.push(row_to_checkpoint(rows, i)) }
-                    Result.Ok(out)
-                }
-                .Err(e) => Result.Err(storage_err("list_checkpoints: ${bsqlite.error_text(e)}"))
-            }
-        })
-        match res { .Ok(v) => v, .Err(e) => fail e }
-    }
+priv struct ClaimPauseSpec {
+    run_id: str,
+    pause_token: str,
+    expected_revision: i64,
+    next_revision: i64,
+    paused_node_id: str,
+    state_json: str,
+    resume_answer_json: str,
+    step_key: str,
+    now_ms: i64,
+}
 
-    fn claim_pause_resume(
-        run_id: str,
-        pause_token: str,
-        expected_revision: i64,
-        next_revision: i64,
-        paused_node_id: str,
-        state_json: str,
-        resume_answer_json: str,
-        step_key: str,
-        now_ms: i64,
-    ) -> bool fails { stategraph.GraphError } {
-        let res: Result<bool, stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
-            try {
-                let _ = st.db.exec("BEGIN IMMEDIATE")?
-                let upd_params: Vec<bsqlite.OwnedVal> = [
-                    .Int(next_revision),
-                    .Int(now_ms),
-                    bsqlite.OwnedVal.text(run_id),
-                    .Int(expected_revision),
-                ]
-                let affected = st.db.exec_params("UPDATE sg_runs SET status = 'running', current_revision = ?, updated_at_ms = ? WHERE id = ? AND status = 'paused' AND current_revision = ?", upd_params.view_of())?
-                if affected == 0 {
-                    let _ = st.db.exec("ROLLBACK")?
-                    return Result.Ok(false)
-                }
-                let q_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(run_id), .Int(expected_revision)]
-                let rows = st.db.query_params("SELECT pause_token FROM sg_checkpoints WHERE run_id = ? AND revision = ?", q_params.view_of())?
-                if rows.is_empty() || sg_cell_str(rows, 0, 0) != pause_token {
-                    let _ = st.db.exec("ROLLBACK")?
-                    return Result.Ok(false)
-                }
-                let ck = stategraph.resume_checkpoint(stategraph.ResumeSpec {
-                    run_id: run_id.clone(),
-                    next_revision,
-                    expected_revision,
-                    paused_node_id: paused_node_id.clone(),
-                    state_json: state_json.clone(),
-                    resume_answer_json: resume_answer_json.clone(),
-                    step_key: step_key.clone(),
-                    now_ms,
-                })
-                let ins_params = checkpoint_params(ck)
-                let _ = st.db.exec_params(INSERT_CHECKPOINT_SQL, ins_params.view_of())?
-                let _ = st.db.exec("COMMIT")?
-                Result.Ok(true)
-            } catch {
-                e => {
-                    rollback_quiet(mut st.db)
-                    Result.Err(storage_err("claim_pause_resume: ${bsqlite.error_text(e)}"))
-                }
+priv fn sg_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+priv fn sg_next_pause_token() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32) ?? []
+    std.text.to_hex(raw)
+}
+
+priv fn sg_claim_pause_resume(
+    handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>,
+    spec: ClaimPauseSpec,
+) -> bool needs { std.sys.Fs } fails { stategraph.GraphError } {
+    let res: Result<bool, stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
+        try {
+            let _ = st.db.exec("BEGIN IMMEDIATE")?
+            let upd_params: Vec<bsqlite.OwnedVal> = [
+                .Int(spec.next_revision),
+                .Int(spec.now_ms),
+                bsqlite.OwnedVal.text(spec.run_id),
+                .Int(spec.expected_revision),
+            ]
+            let affected = st.db.exec_params("UPDATE sg_runs SET status = 'running', current_revision = ?, updated_at_ms = ? WHERE id = ? AND status = 'paused' AND current_revision = ?", upd_params.view_of())?
+            if affected == 0 {
+                let _ = st.db.exec("ROLLBACK")?
+                return Result.Ok(false)
             }
-        })
-        match res { .Ok(v) => v, .Err(e) => fail e }
+            let q_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(spec.run_id), .Int(spec.expected_revision)]
+            let rows = st.db.query_params("SELECT pause_token FROM sg_checkpoints WHERE run_id = ? AND revision = ?", q_params.view_of())?
+            if rows.is_empty() || sg_cell_str(rows, 0, 0) != spec.pause_token {
+                let _ = st.db.exec("ROLLBACK")?
+                return Result.Ok(false)
+            }
+            let ck = stategraph.resume_checkpoint(stategraph.ResumeSpec {
+                run_id: spec.run_id.clone(),
+                next_revision: spec.next_revision,
+                expected_revision: spec.expected_revision,
+                paused_node_id: spec.paused_node_id.clone(),
+                state_json: spec.state_json.clone(),
+                resume_answer_json: spec.resume_answer_json.clone(),
+                step_key: spec.step_key.clone(),
+                now_ms: spec.now_ms,
+            })
+            let ins_params = checkpoint_params(ck)
+            let _ = st.db.exec_params(INSERT_CHECKPOINT_SQL, ins_params.view_of())?
+            let _ = st.db.exec("COMMIT")?
+            Result.Ok(true)
+        } catch {
+            e => {
+                rollback_quiet(mut st.db)
+                Result.Err(storage_err("claim_pause_resume: ${bsqlite.error_text(e)}"))
+            }
+        }
+    })
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
+
+/// Shareable pure-Blood SQLite store backed by `bsqlite` (WAL mode on disk files).
+/// Applies `stategraph.migrations()` automatically and executes multi-row transitions atomically.
+pub layer SqliteStore(path: str): stategraph.Store needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>> = sg_open(path)?
+    // bandage-ignore-next-line code-duplication -- Blood layers cannot forward another layer's service ops; all logic lives in shared sg_* helpers
+    defer sg_close(move handle)
+
+    fn now_ms() -> i64 { sg_now_ms() }
+    fn next_pause_token() -> str { sg_next_pause_token() }
+    fn insert_run(rec: stategraph.RunRecord) fails { stategraph.GraphError } { sg_insert_run(handle, rec)? }
+    fn load_run(run_id: str) -> Option<stategraph.RunRecord> fails { stategraph.GraphError } { sg_load_run(handle, run_id)? }
+    fn update_run_head(run_id: str, status: stategraph.RunStatus, current_revision: i64, current_node: str, now_ms: i64) fails { stategraph.GraphError } { sg_update_run_head(handle, run_id, status, current_revision, current_node, now_ms)? }
+    fn append_checkpoint(rec: stategraph.CheckpointRecord) fails { stategraph.GraphError } { sg_append_checkpoint(handle, rec)? }
+    fn commit_new_run(run: stategraph.RunRecord, checkpoint: stategraph.CheckpointRecord) fails { stategraph.GraphError } { sg_commit_new_run(handle, run, checkpoint)? }
+    fn commit_step(run_id: str, status: stategraph.RunStatus, current_revision: i64, current_node: str, now_ms: i64, checkpoint: stategraph.CheckpointRecord) fails { stategraph.GraphError } { sg_commit_step(handle, run_id, status, current_revision, current_node, now_ms, checkpoint)? }
+    fn load_checkpoint(run_id: str, revision: i64) -> Option<stategraph.CheckpointRecord> fails { stategraph.GraphError } { sg_load_checkpoint(handle, run_id, revision)? }
+    fn load_latest_checkpoint(run_id: str) -> Option<stategraph.CheckpointRecord> fails { stategraph.GraphError } { sg_load_latest_checkpoint(handle, run_id)? }
+    fn list_checkpoints(run_id: str) -> Vec<stategraph.CheckpointRecord> fails { stategraph.GraphError } { sg_list_checkpoints(handle, run_id)? }
+    fn claim_pause_resume(run_id: str, pause_token: str, expected_revision: i64, next_revision: i64, paused_node_id: str, state_json: str, resume_answer_json: str, step_key: str, now_ms: i64) -> bool fails { stategraph.GraphError } {
+        sg_claim_pause_resume(handle, ClaimPauseSpec { run_id: run_id.clone(), pause_token: pause_token.clone(), expected_revision, next_revision, paused_node_id: paused_node_id.clone(), state_json: state_json.clone(), resume_answer_json: resume_answer_json.clone(), step_key: step_key.clone(), now_ms })?
+    }
+}
+
+/// In-memory pure-Blood SQLite store loaded from a binary SQLite image (`bsqlite.Database.open_memory_with_key`).
+/// Seeds per-connection SQL randomness and applies pending `stategraph.migrations()`.
+pub layer SqliteStoreFromBytes(move image: Vec<u8>): stategraph.Store needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>> = sg_open_bytes(move image)?
+    defer sg_close(move handle)
+
+    fn now_ms() -> i64 { sg_now_ms() }
+    fn next_pause_token() -> str { sg_next_pause_token() }
+    fn insert_run(rec: stategraph.RunRecord) fails { stategraph.GraphError } { sg_insert_run(handle, rec)? }
+    fn load_run(run_id: str) -> Option<stategraph.RunRecord> fails { stategraph.GraphError } { sg_load_run(handle, run_id)? }
+    fn update_run_head(run_id: str, status: stategraph.RunStatus, current_revision: i64, current_node: str, now_ms: i64) fails { stategraph.GraphError } { sg_update_run_head(handle, run_id, status, current_revision, current_node, now_ms)? }
+    fn append_checkpoint(rec: stategraph.CheckpointRecord) fails { stategraph.GraphError } { sg_append_checkpoint(handle, rec)? }
+    fn commit_new_run(run: stategraph.RunRecord, checkpoint: stategraph.CheckpointRecord) fails { stategraph.GraphError } { sg_commit_new_run(handle, run, checkpoint)? }
+    fn commit_step(run_id: str, status: stategraph.RunStatus, current_revision: i64, current_node: str, now_ms: i64, checkpoint: stategraph.CheckpointRecord) fails { stategraph.GraphError } { sg_commit_step(handle, run_id, status, current_revision, current_node, now_ms, checkpoint)? }
+    fn load_checkpoint(run_id: str, revision: i64) -> Option<stategraph.CheckpointRecord> fails { stategraph.GraphError } { sg_load_checkpoint(handle, run_id, revision)? }
+    fn load_latest_checkpoint(run_id: str) -> Option<stategraph.CheckpointRecord> fails { stategraph.GraphError } { sg_load_latest_checkpoint(handle, run_id)? }
+    fn list_checkpoints(run_id: str) -> Vec<stategraph.CheckpointRecord> fails { stategraph.GraphError } { sg_list_checkpoints(handle, run_id)? }
+    fn claim_pause_resume(run_id: str, pause_token: str, expected_revision: i64, next_revision: i64, paused_node_id: str, state_json: str, resume_answer_json: str, step_key: str, now_ms: i64) -> bool fails { stategraph.GraphError } {
+        sg_claim_pause_resume(handle, ClaimPauseSpec { run_id: run_id.clone(), pause_token: pause_token.clone(), expected_revision, next_revision, paused_node_id: paused_node_id.clone(), state_json: state_json.clone(), resume_answer_json: resume_answer_json.clone(), step_key: step_key.clone(), now_ms })?
     }
 }
