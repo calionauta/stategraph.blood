@@ -385,3 +385,112 @@ test "50-node cyclic graph compiles, steps 200 times, and builds 201-node revisi
     }
 }
 
+test "empty raw resume advances pause_before node once and assert_trace skips resume marker" {
+    let g = stategraph.Graph.new("pause_empty")
+        .node("gate", "Gate", [], true)
+        .edge(stategraph.START, "gate")
+        .edge("gate", stategraph.END)
+        .compile()?
+
+    provide { stategraph.InMemoryStore() } {
+        let r1 = stategraph.start<CounterState>(
+            g,
+            "pe-1",
+            CounterState { step: 0, note: "" },
+            |_, s| { .Next { state: CounterState { step: s.step + 1, note: "done" } } },
+        )?
+        let tok = match r1 {
+            .Paused { node_id, pause_token, .. } => {
+                assert node_id == "gate"
+                pause_token
+            }
+            .Completed { .. } => fail stategraph.GraphError { kind: .Topology, message: "expected pause" }
+        }
+        let r2 = stategraph.resume<CounterState>(
+            g,
+            "pe-1",
+            tok,
+            "",
+            |ctx, s| {
+                assert ctx.resume_answer is .Some("{}")
+                .Next { state: CounterState { step: s.step + 1, note: "resumed" } }
+            },
+        )?
+        assert r2 is .Completed { state, .. } && state.step == 1 && state.note == "resumed"
+        stategraph.assert_trace("pe-1", ["gate", "gate"])?
+    }
+}
+
+test "inspect_lineage enforces MAX_LINEAGE_DEPTH matching trace_revision_chain" {
+    let total = stategraph.MAX_LINEAGE_DEPTH + 2
+    provide { stategraph.InMemoryStore() } {
+        for i in 0..total.to_u64() {
+            let idx = i.to_i64()
+            let id = "r-$idx"
+            let parent_id = if idx == 0 { "" } else { "r-${idx - 1}" }
+            let parent_rev = if idx == 0 { -1 } else { 0 }
+            let run = sample_run(id, .Running, 0, "n0", parent_id, parent_rev)
+            let ck = sample_ck(id, 0, parent_id, parent_rev, stategraph.START, "n0", .Running)
+            stategraph.Store.commit_new_run(run, ck)?
+        }
+        let tip = "r-${total - 1}"
+        let lin = stategraph.inspect_lineage(tip)?
+        let expected_len = (stategraph.MAX_LINEAGE_DEPTH + 1).to_u64()
+        assert lin.ancestry.len() == expected_len
+        let chain = stategraph.trace_revision_chain(tip, 0)?
+        assert chain.len() == expected_len
+    }
+}
+
+test "InMemoryStore claim_pause_resume rejects duplicate next_revision without mutating run status" {
+    let g = stategraph.Graph.new("dup_claim")
+        .node("gate", "Gate", [], true)
+        .edge(stategraph.START, "gate")
+        .edge("gate", stategraph.END)
+        .compile()?
+
+    provide { stategraph.InMemoryStore() } {
+        let r1 = stategraph.start<CounterState>(
+            g,
+            "dc-1",
+            CounterState { step: 0, note: "" },
+            |_, s| { .Next { state: s.clone() } },
+        )?
+        let tok = match r1 {
+            .Paused { pause_token, .. } => pause_token
+            .Completed { .. } => fail stategraph.GraphError { kind: .Topology, message: "expected pause" }
+        }
+        // Plant a conflicting revision 2 before attempting claim_pause_resume with next_revision = 2.
+        stategraph.Store.append_checkpoint(sample_ck("dc-1", 2, "dc-1", 1, "gate", "gate", .Running))?
+        let dup_err: Option<stategraph.GraphErrorKind> = try {
+            let _ = stategraph.Store.claim_pause_resume("dc-1", tok, 1, 2, "gate", "{}", "{}", "dup-key", 2_000)?
+            .None
+        } catch {
+            stategraph.GraphError { kind, .. } => .Some(kind)
+        }
+        assert dup_err is .Some(.StorageError)
+        let after = stategraph.Store.load_run("dc-1")?
+        assert after is .Some(r) && r.status is .Paused && r.current_revision == 1
+    }
+}
+
+test "build_revision_chain falls back to lazy map index on >16 mixed cross-run checkpoints" {
+    let cks: Vec<stategraph.CheckpointRecord> = []
+    // Populate 18 checkpoints for run "a" in reverse order so direct index guess misses.
+    for i in 0u64..18u64 {
+        let rev = 17 - i.to_i64()
+        let parent_id = if rev == 0 { "" } else { "a" }
+        let parent_rev = rev - 1
+        cks.push(sample_ck("a", rev, parent_id, parent_rev, "n", "n", .Running))
+    }
+    cks.push(sample_ck("b", 0, "a", 17, "n", "n", .Running))
+    cks.push(sample_ck("b", 1, "b", 0, "n", stategraph.END, .Completed))
+    let chain = stategraph.build_revision_chain(cks, "b", 1)?
+    assert chain.len() == 20u64
+    assert chain[0].run_id == "a" && chain[0].revision == 0
+    assert chain[17].run_id == "a" && chain[17].revision == 17
+    assert chain[18].run_id == "b" && chain[18].revision == 0
+    assert chain[19].run_id == "b" && chain[19].revision == 1
+}
+
+

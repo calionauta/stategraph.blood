@@ -483,6 +483,7 @@ pub fn resume<S: std.Json>(
     let now_ms = resolve_now_ms(options.now_ms)
     let next_rev = ck.revision + 1
     let key = step_key(run_id, next_rev, ck.node_id)
+    let effective_answer: str = if answer_json.trim().is_empty() { "{}" } else { answer_json.clone() }
     let won = Store.claim_pause_resume(
         run_id,
         pause_token,
@@ -490,7 +491,7 @@ pub fn resume<S: std.Json>(
         next_rev,
         ck.node_id,
         ck.state_json,
-        answer_json,
+        effective_answer,
         key,
         now_ms,
     )?
@@ -503,7 +504,7 @@ pub fn resume<S: std.Json>(
         expected_revision: ck.revision,
         paused_node_id: ck.node_id.clone(),
         state_json: ck.state_json.clone(),
-        resume_answer_json: answer_json.clone(),
+        resume_answer_json: effective_answer,
         step_key: key,
         now_ms,
     })
@@ -727,13 +728,14 @@ priv fn load_ancestry_from(
     start_id: str,
     move initial_seen: std.Set<str>,
     include_checkpoints: bool,
+    start_depth: i64 = 0,
 ) -> (Vec<RunRecord>, Vec<i64>, Vec<CheckpointRecord>) needs { Store } fails { GraphError } {
     let ancestry_runs: Vec<RunRecord> = []
     let ancestry_counts: Vec<i64> = []
     let all_cks: Vec<CheckpointRecord> = []
     let seen = move initial_seen
     let cur_id = start_id.clone()
-    let depth: i64 = 0
+    let depth: i64 = start_depth
     while !cur_id.is_empty() && depth <= MAX_LINEAGE_DEPTH {
         if !seen.insert_str_view(cur_id) { break }
         let .Some(cur) = Store.load_run(cur_id)? else { break }
@@ -761,7 +763,7 @@ pub fn inspect_lineage(run_id: str) -> RunLineage needs { Store } fails { GraphE
     let seen: std.Set<str> = std.Set.new<str>()
     let _ = seen.insert_str_view(root.id)
     let parent_start = if root.parent_run_id != root.id { root.parent_run_id.clone() } else { "" }
-    let (parent_runs, parent_counts, _) = load_ancestry_from(parent_start, move seen, false)?
+    let (parent_runs, parent_counts, _) = load_ancestry_from(parent_start, move seen, false, 1)?
     let ancestry_runs: Vec<RunRecord> = [root.clone()]
     let ancestry_counts: Vec<i64> = [checkpoints.len().to_i64()]
     for r in parent_runs { ancestry_runs.push(r.clone()) }

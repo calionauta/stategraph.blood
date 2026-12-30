@@ -309,3 +309,90 @@ test "sqlite commit_step rejects missing run, empty pause_token fails, and resum
         }
     }
 }
+
+test "sqlite update_run_head returns RunNotFound and duplicate insert/commit_new_run return RunExists" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("stategraph-sqlite-v024")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.r#test.TempDir.join(dir, "sg-v024.db")?
+
+        provide { stategraph.sqlite.SqliteStore(db_path) } {
+            let miss_upd: Option<stategraph.GraphErrorKind> = try {
+                stategraph.Store.update_run_head("ghost", .Running, 0, "a", 1_000)?
+                .None
+            } catch {
+                stategraph.GraphError { kind, .. } => .Some(kind)
+            }
+            assert miss_upd is .Some(.RunNotFound)
+
+            let run = stategraph.RunRecord {
+                id: "dup-r",
+                graph_name: "g",
+                status: .Running,
+                current_revision: 0,
+                current_node: "a",
+                parent_run_id: "",
+                parent_revision: -1,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            }
+            let ck0 = stategraph.CheckpointRecord {
+                run_id: "dup-r",
+                revision: 0,
+                parent_run_id: "",
+                parent_revision: -1,
+                node_id: stategraph.START,
+                next_node_id: "a",
+                branch: "",
+                status: .Running,
+                step_key: "dup-r-0",
+                state_json: "{}",
+                pause_token: "",
+                pause_reason: "",
+                pause_prompt_json: "",
+                resume_answer_json: "",
+                error_text: "",
+                created_at_ms: 1_000,
+            }
+            stategraph.Store.commit_new_run(run, ck0)?
+
+            let dup_ins: Option<stategraph.GraphErrorKind> = try {
+                stategraph.Store.insert_run(run)?
+                .None
+            } catch {
+                stategraph.GraphError { kind, .. } => .Some(kind)
+            }
+            assert dup_ins is .Some(.RunExists)
+
+            let dup_commit: Option<stategraph.GraphErrorKind> = try {
+                stategraph.Store.commit_new_run(run, ck0)?
+                .None
+            } catch {
+                stategraph.GraphError { kind, .. } => .Some(kind)
+            }
+            assert dup_commit is .Some(.RunExists)
+
+            // Duplicate checkpoint on a brand-new run still rolls back and returns StorageError (not RunExists).
+            let fresh_run = stategraph.RunRecord {
+                id: "fresh-r",
+                graph_name: "g",
+                status: .Running,
+                current_revision: 0,
+                current_node: "a",
+                parent_run_id: "",
+                parent_revision: -1,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            }
+            let dup_ck_err: Option<stategraph.GraphErrorKind> = try {
+                stategraph.Store.commit_new_run(fresh_run, ck0)?
+                .None
+            } catch {
+                stategraph.GraphError { kind, .. } => .Some(kind)
+            }
+            assert dup_ck_err is .Some(.StorageError)
+            assert stategraph.Store.load_run("fresh-r")? is .None
+        }
+    }
+}
+

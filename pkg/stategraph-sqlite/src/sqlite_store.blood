@@ -186,12 +186,29 @@ priv const SELECT_LATEST_CHECKPOINT_SQL: str = "SELECT run_id, revision, parent_
 
 priv const LIST_CHECKPOINTS_SQL: str = "SELECT run_id, revision, parent_run_id, parent_revision, node_id, next_node_id, branch, status, step_key, state_json, pause_token, pause_reason, pause_prompt_json, resume_answer_json, error_text, created_at_ms FROM sg_checkpoints WHERE run_id = ? ORDER BY revision ASC"
 
+priv fn sg_run_exists(mut db: bsqlite.Database, run_id: str) -> bool needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(run_id)]
+    match (try db.query_params("SELECT 1 FROM sg_runs WHERE id = ? LIMIT 1", params.view_of())) {
+        .Ok(rows) => !rows.is_empty()
+        .Err(_) => false
+    }
+}
+
 priv fn sg_insert_run(handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>, rec: stategraph.RunRecord) needs { std.sys.Fs } fails { stategraph.GraphError } {
-    let res = std.sync.Shared.with_mutex(handle, { mut st =>
+    let res: Result<(), stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
         let params = run_params(rec)
-        try st.db.exec_params(INSERT_RUN_SQL, params.view_of())
+        match (try st.db.exec_params(INSERT_RUN_SQL, params.view_of())) {
+            .Ok(_) => Result.Ok(())
+            .Err(e) => {
+                if sg_run_exists(mut st.db, rec.id) {
+                    Result.Err(stategraph.GraphError { kind: .RunExists, message: "run '${rec.id}' already exists" })
+                } else {
+                    Result.Err(storage_err("insert_run: ${bsqlite.error_text(e)}"))
+                }
+            }
+        }
     })
-    if res is .Err(e) { fail storage_err("insert_run: ${bsqlite.error_text(e)}") }
+    if res is .Err(e) { fail e }
 }
 
 priv fn sg_load_run(handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>, run_id: str) -> Option<stategraph.RunRecord> needs { std.sys.Fs } fails { stategraph.GraphError } {
@@ -206,7 +223,7 @@ priv fn sg_load_run(handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>, run_id:
 }
 
 priv fn sg_update_run_head(handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>, run_id: str, status: stategraph.RunStatus, current_revision: i64, current_node: str, now_ms: i64) needs { std.sys.Fs } fails { stategraph.GraphError } {
-    let res = std.sync.Shared.with_mutex(handle, { mut st =>
+    let res: Result<(), stategraph.GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
         let params: Vec<bsqlite.OwnedVal> = [
             bsqlite.OwnedVal.text(status.as_str()),
             .Int(current_revision),
@@ -214,9 +231,18 @@ priv fn sg_update_run_head(handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>, 
             .Int(now_ms),
             bsqlite.OwnedVal.text(run_id),
         ]
-        try st.db.exec_params(UPDATE_RUN_HEAD_SQL, params.view_of())
+        match (try st.db.exec_params(UPDATE_RUN_HEAD_SQL, params.view_of())) {
+            .Ok(affected) => {
+                if affected == 0 {
+                    Result.Err(stategraph.GraphError { kind: .RunNotFound, message: "run '$run_id' not found" })
+                } else {
+                    Result.Ok(())
+                }
+            }
+            .Err(e) => Result.Err(storage_err("update_run_head: ${bsqlite.error_text(e)}"))
+        }
     })
-    if res is .Err(e) { fail storage_err("update_run_head: ${bsqlite.error_text(e)}") }
+    if res is .Err(e) { fail e }
 }
 
 priv fn sg_append_checkpoint(handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>, rec: stategraph.CheckpointRecord) needs { std.sys.Fs } fails { stategraph.GraphError } {
@@ -240,7 +266,11 @@ priv fn sg_commit_new_run(handle: std.sync.Shared<std.sync.Mutex<SgDbHandle>>, r
         } catch {
             e => {
                 rollback_quiet(mut st.db)
-                Result.Err(storage_err("commit_new_run: ${bsqlite.error_text(e)}"))
+                if sg_run_exists(mut st.db, run.id) {
+                    Result.Err(stategraph.GraphError { kind: .RunExists, message: "run '${run.id}' already exists" })
+                } else {
+                    Result.Err(storage_err("commit_new_run: ${bsqlite.error_text(e)}"))
+                }
             }
         }
     })

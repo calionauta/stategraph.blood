@@ -9,10 +9,6 @@ priv struct MemState {
     token_seq: u64,
 }
 
-priv fn mem_find_run_idx(st: MemState, run_id: str) -> Option<u64> {
-    st.run_index.index_of_str_opt(run_id)
-}
-
 priv fn mem_run_slot(st: MemState, run_id: str) -> Option<u64> {
     match (try st.run_index.get_str(run_id)) {
         .Ok(idx) => .Some(idx)
@@ -86,7 +82,7 @@ priv fn mem_register_run(mut st: MemState, rec: RunRecord) -> u64 {
 }
 
 priv fn mem_insert_run_checked(mut st: MemState, rec: RunRecord) -> Result<(), GraphError> {
-    if mem_find_run_idx(st, rec.id) is .Some(_) {
+    if st.run_index.contains_str(rec.id) {
         return .Err(GraphError { kind: .RunExists, message: "run '${rec.id}' already exists" })
     }
     let _ = mem_register_run(mut st, rec)
@@ -209,7 +205,7 @@ pub layer InMemoryStore: Store {
 
     fn commit_new_run(run: RunRecord, checkpoint: CheckpointRecord) fails { GraphError } {
         let res: Result<(), GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
-            if mem_find_run_idx(st, run.id) is .Some(_) {
+            if st.run_index.contains_str(run.id) {
                 return Result.Err(GraphError { kind: .RunExists, message: "run '${run.id}' already exists" })
             }
             if checkpoint.run_id == run.id {
@@ -339,6 +335,9 @@ pub layer InMemoryStore: Store {
             }
             if !std.crypto.ct_eq(st.run_checkpoints[ridx][cidx].pause_token, pause_token) {
                 return Result.Ok(false)
+            }
+            if mem_find_ck_in(st.run_checkpoints[ridx], next_revision) is .Some(_) {
+                return Result.Err(GraphError { kind: .StorageError, message: "duplicate checkpoint revision $next_revision" })
             }
             let ck = resume_checkpoint(ResumeSpec {
                 run_id: run_id.clone(),
