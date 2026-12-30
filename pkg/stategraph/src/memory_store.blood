@@ -2,58 +2,112 @@ namespace stategraph
 
 priv struct MemState {
     runs: Vec<RunRecord>,
-    checkpoints: Vec<CheckpointRecord>,
+    run_index: std.Map<str, u64>,
+    run_checkpoints: Vec<Vec<CheckpointRecord>>,
+    orphan_checkpoints: Vec<CheckpointRecord>,
     logical_ms: i64,
     token_seq: u64,
 }
 
-priv fn mem_find_run_idx(runs: Vec<RunRecord>, run_id: str) -> Option<u64> {
-    for i in 0..runs.len() {
-        if runs[i].id == run_id {
-            return .Some(i)
-        }
-    }
-    .None
+priv fn mem_find_run_idx(st: MemState, run_id: str) -> Option<u64> {
+    st.run_index.index_of_str_opt(run_id)
 }
 
-priv fn mem_find_ck_idx(cks: Vec<CheckpointRecord>, run_id: str, revision: i64) -> Option<u64> {
+priv fn mem_run_slot(st: MemState, run_id: str) -> Option<u64> {
+    match (try st.run_index.get_str(run_id)) {
+        .Ok(idx) => .Some(idx)
+        .Err(_) => .None
+    }
+}
+
+priv fn mem_find_ck_in(cks: Vec<CheckpointRecord>, revision: i64) -> Option<u64> {
+    if revision >= 0 {
+        let guess = revision.to_u64()
+        if guess < cks.len() && cks[guess].revision == revision {
+            return .Some(guess)
+        }
+    }
     for i in 0..cks.len() {
-        if cks[i].run_id == run_id && cks[i].revision == revision {
+        if cks[i].revision == revision {
             return .Some(i)
         }
     }
     .None
 }
 
-priv fn mem_latest_ck(cks: Vec<CheckpointRecord>, run_id: str) -> Option<CheckpointRecord> {
-    let best: Option<CheckpointRecord> = .None
-    for ck in cks {
-        if ck.run_id == run_id {
-            let take = match best {
-                .None => true
-                .Some(prev) => ck.revision > prev.revision
-            }
-            if take {
-                best = .Some(ck.dup())
-            }
+priv fn mem_latest_in(cks: Vec<CheckpointRecord>) -> Option<CheckpointRecord> {
+    let n = cks.len()
+    if n == 0u64 { return .None }
+    let best_idx = n - 1u64
+    let best_rev = cks[best_idx].revision
+    for i in 0..best_idx {
+        if cks[i].revision > best_rev {
+            best_rev = cks[i].revision
+            best_idx = i
         }
     }
-    best
+    .Some(cks[best_idx].clone())
+}
+
+priv fn mem_latest_orphan(cks: Vec<CheckpointRecord>, run_id: str) -> Option<CheckpointRecord> {
+    let found = false
+    let best_idx: u64 = 0u64
+    let best_rev: i64 = 0
+    for i in 0..cks.len() {
+        if cks[i].run_id == run_id && (!found || cks[i].revision > best_rev) {
+            best_rev = cks[i].revision
+            best_idx = i
+            found = true
+        }
+    }
+    if found { .Some(cks[best_idx].clone()) } else { .None }
+}
+
+priv fn mem_adopt_orphans(mut st: MemState, run_id: str, ridx: u64) {
+    if st.orphan_checkpoints.is_empty() { return }
+    let keep: Vec<CheckpointRecord> = []
+    for ck in st.orphan_checkpoints {
+        if ck.run_id == run_id {
+            st.run_checkpoints[ridx].push(ck.clone())
+        } else {
+            keep.push(ck.clone())
+        }
+    }
+    st.orphan_checkpoints = keep
+}
+
+priv fn mem_register_run(mut st: MemState, rec: RunRecord) -> u64 {
+    let ridx = st.runs.len()
+    st.runs.push(rec.clone())
+    st.run_checkpoints.push([])
+    st.run_index.insert(rec.id.clone(), ridx)
+    mem_adopt_orphans(mut st, rec.id, ridx)
+    ridx
 }
 
 priv fn mem_insert_run_checked(mut st: MemState, rec: RunRecord) -> Result<(), GraphError> {
-    if mem_find_run_idx(st.runs, rec.id) is .Some(_) {
+    if mem_find_run_idx(st, rec.id) is .Some(_) {
         return .Err(GraphError { kind: .RunExists, message: "run '${rec.id}' already exists" })
     }
-    st.runs.push(rec.dup())
+    let _ = mem_register_run(mut st, rec)
     .Ok(())
 }
 
 priv fn mem_append_ck_checked(mut st: MemState, rec: CheckpointRecord) -> Result<(), GraphError> {
-    if mem_find_ck_idx(st.checkpoints, rec.run_id, rec.revision) is .Some(_) {
-        return .Err(GraphError { kind: .StorageError, message: "duplicate checkpoint (${rec.run_id}, rev ${rec.revision})" })
+    match mem_run_slot(st, rec.run_id) {
+        .Some(ridx) => {
+            if mem_find_ck_in(st.run_checkpoints[ridx], rec.revision) is .Some(_) {
+                return .Err(GraphError { kind: .StorageError, message: "duplicate checkpoint (${rec.run_id}, rev ${rec.revision})" })
+            }
+            st.run_checkpoints[ridx].push(rec.clone())
+        }
+        .None => {
+            if find_checkpoint_idx(st.orphan_checkpoints, rec.run_id, rec.revision) is .Some(_) {
+                return .Err(GraphError { kind: .StorageError, message: "duplicate checkpoint (${rec.run_id}, rev ${rec.revision})" })
+            }
+            st.orphan_checkpoints.push(rec.clone())
+        }
     }
-    st.checkpoints.push(rec.dup())
     .Ok(())
 }
 
@@ -64,19 +118,35 @@ priv fn mem_set_run_head(
     current_revision: i64,
     current_node: str,
     now_ms: i64,
-) -> Result<(), GraphError> {
-    let .Some(idx) = mem_find_run_idx(st.runs, run_id) else {
+) -> Result<u64, GraphError> {
+    let .Some(idx) = mem_run_slot(st, run_id) else {
         return .Err(GraphError { kind: .RunNotFound, message: "run '$run_id' not found" })
     }
     st.runs[idx].status = status
     st.runs[idx].current_revision = current_revision
     st.runs[idx].current_node = current_node.clone()
     st.runs[idx].updated_at_ms = now_ms
-    .Ok(())
+    .Ok(idx)
+}
+
+priv fn mem_is_sorted(cks: Vec<CheckpointRecord>) -> bool {
+    for i in 1u64..cks.len() {
+        if cks[i].revision < cks[i - 1u64].revision {
+            return false
+        }
+    }
+    true
 }
 
 priv fn mem_open() -> std.sync.Shared<std.sync.Mutex<MemState>> {
-    std.sync.Shared.new_mutex<MemState>(MemState { runs: [], checkpoints: [], logical_ms: 1_000, token_seq: 0u64 })
+    std.sync.Shared.new_mutex<MemState>(MemState {
+        runs: [],
+        run_index: std.Map.new<str, u64>(),
+        run_checkpoints: [],
+        orphan_checkpoints: [],
+        logical_ms: 1_000,
+        token_seq: 0u64,
+    })
 }
 
 priv fn mem_close(move handle: std.sync.Shared<std.sync.Mutex<MemState>>) {
@@ -84,7 +154,8 @@ priv fn mem_close(move handle: std.sync.Shared<std.sync.Mutex<MemState>>) {
 }
 
 /// Pure zero-dependency, zero-capability in-memory `Store` layer with atomic semantics.
-/// Suitable for unit tests, deterministic simulation (`pkg/verify`), and Wasm hosts.
+/// Runs and checkpoints are indexed in O(1) per run; suitable for unit tests,
+/// deterministic simulation (`pkg/verify`), and Wasm hosts.
 pub layer InMemoryStore: Store {
     let handle: std.sync.Shared<std.sync.Mutex<MemState>> = mem_open()
     defer mem_close(move handle)
@@ -97,15 +168,13 @@ pub layer InMemoryStore: Store {
     }
 
     fn next_pause_token() -> str {
-        std.sync.Shared.with_mutex(handle, { mut st =>
+        let seq = std.sync.Shared.with_mutex(handle, { mut st =>
             st.token_seq += 1u64
-            let seq = st.token_seq
-            let raw = std.bytes.of_str("mem-pause-$seq")
-            let digest = std.hash.blake3(raw.view_of())
-            let vec: Vec<u8> = []
-            for b in digest { vec.push(b) }
-            std.text.to_hex(vec)
+            st.token_seq
         })
+        let raw = std.bytes.of_str("mem-pause-$seq")
+        let digest = std.hash.blake3(raw.view_of())
+        std.enc.hex_32(digest)
     }
 
     fn insert_run(rec: RunRecord) fails { GraphError } {
@@ -117,15 +186,15 @@ pub layer InMemoryStore: Store {
 
     fn load_run(run_id: str) -> Option<RunRecord> fails { GraphError } {
         std.sync.Shared.with_mutex(handle, { st =>
-            match mem_find_run_idx(st.runs, run_id) {
-                .Some(idx) => .Some(st.runs[idx].dup())
+            match mem_run_slot(st, run_id) {
+                .Some(idx) => .Some(st.runs[idx].clone())
                 .None => .None
             }
         })
     }
 
     fn update_run_head(run_id: str, status: RunStatus, current_revision: i64, current_node: str, now_ms: i64) fails { GraphError } {
-        let res: Result<(), GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
+        let res: Result<u64, GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
             mem_set_run_head(mut st, run_id, status, current_revision, current_node, now_ms)
         })
         if res is .Err(e) { fail e }
@@ -140,14 +209,26 @@ pub layer InMemoryStore: Store {
 
     fn commit_new_run(run: RunRecord, checkpoint: CheckpointRecord) fails { GraphError } {
         let res: Result<(), GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
-            if mem_find_run_idx(st.runs, run.id) is .Some(_) {
+            if mem_find_run_idx(st, run.id) is .Some(_) {
                 return Result.Err(GraphError { kind: .RunExists, message: "run '${run.id}' already exists" })
             }
-            if mem_find_ck_idx(st.checkpoints, checkpoint.run_id, checkpoint.revision) is .Some(_) {
+            if checkpoint.run_id == run.id {
+                if find_checkpoint_idx(st.orphan_checkpoints, checkpoint.run_id, checkpoint.revision) is .Some(_) {
+                    return Result.Err(GraphError { kind: .StorageError, message: "duplicate initial checkpoint" })
+                }
+            } else if mem_run_slot(st, checkpoint.run_id) is .Some(other_idx) {
+                if mem_find_ck_in(st.run_checkpoints[other_idx], checkpoint.revision) is .Some(_) {
+                    return Result.Err(GraphError { kind: .StorageError, message: "duplicate initial checkpoint" })
+                }
+            } else if find_checkpoint_idx(st.orphan_checkpoints, checkpoint.run_id, checkpoint.revision) is .Some(_) {
                 return Result.Err(GraphError { kind: .StorageError, message: "duplicate initial checkpoint" })
             }
-            st.runs.push(run.dup())
-            st.checkpoints.push(checkpoint.dup())
+            let ridx = mem_register_run(mut st, run)
+            if checkpoint.run_id == run.id {
+                st.run_checkpoints[ridx].push(checkpoint.clone())
+            } else {
+                let _ = mem_append_ck_checked(mut st, checkpoint)
+            }
             Result.Ok(())
         })
         if res is .Err(e) { fail e }
@@ -162,12 +243,21 @@ pub layer InMemoryStore: Store {
         checkpoint: CheckpointRecord,
     ) fails { GraphError } {
         let res: Result<(), GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
-            if mem_find_ck_idx(st.checkpoints, checkpoint.run_id, checkpoint.revision) is .Some(_) {
-                return Result.Err(GraphError { kind: .StorageError, message: "duplicate checkpoint revision ${checkpoint.revision}" })
+            match mem_run_slot(st, checkpoint.run_id) {
+                .Some(c_ridx) => {
+                    if mem_find_ck_in(st.run_checkpoints[c_ridx], checkpoint.revision) is .Some(_) {
+                        return Result.Err(GraphError { kind: .StorageError, message: "duplicate checkpoint revision ${checkpoint.revision}" })
+                    }
+                }
+                .None => {
+                    if find_checkpoint_idx(st.orphan_checkpoints, checkpoint.run_id, checkpoint.revision) is .Some(_) {
+                        return Result.Err(GraphError { kind: .StorageError, message: "duplicate checkpoint revision ${checkpoint.revision}" })
+                    }
+                }
             }
             let upd = mem_set_run_head(mut st, run_id, status, current_revision, current_node, now_ms)
             if upd is .Err(e) { return Result.Err(e) }
-            st.checkpoints.push(checkpoint.dup())
+            let _ = mem_append_ck_checked(mut st, checkpoint)
             Result.Ok(())
         })
         if res is .Err(e) { fail e }
@@ -175,32 +265,52 @@ pub layer InMemoryStore: Store {
 
     fn load_checkpoint(run_id: str, revision: i64) -> Option<CheckpointRecord> fails { GraphError } {
         std.sync.Shared.with_mutex(handle, { st =>
-            match mem_find_ck_idx(st.checkpoints, run_id, revision) {
-                .Some(idx) => .Some(st.checkpoints[idx].dup())
-                .None => .None
+            match mem_run_slot(st, run_id) {
+                .Some(ridx) => match mem_find_ck_in(st.run_checkpoints[ridx], revision) {
+                    .Some(cidx) => .Some(st.run_checkpoints[ridx][cidx].clone())
+                    .None => .None
+                }
+                .None => match find_checkpoint_idx(st.orphan_checkpoints, run_id, revision) {
+                    .Some(cidx) => .Some(st.orphan_checkpoints[cidx].clone())
+                    .None => .None
+                }
             }
         })
     }
 
     fn load_latest_checkpoint(run_id: str) -> Option<CheckpointRecord> fails { GraphError } {
         std.sync.Shared.with_mutex(handle, { st =>
-            mem_latest_ck(st.checkpoints, run_id)
+            match mem_run_slot(st, run_id) {
+                .Some(ridx) => mem_latest_in(st.run_checkpoints[ridx])
+                .None => mem_latest_orphan(st.orphan_checkpoints, run_id)
+            }
         })
     }
 
     fn list_checkpoints(run_id: str) -> Vec<CheckpointRecord> fails { GraphError } {
         std.sync.Shared.with_mutex(handle, { st =>
             let out: Vec<CheckpointRecord> = []
-            for ck in st.checkpoints {
-                if ck.run_id == run_id {
-                    out.push(ck.dup())
+            match mem_run_slot(st, run_id) {
+                .Some(ridx) => {
+                    for ck in st.run_checkpoints[ridx] {
+                        out.push(ck.clone())
+                    }
+                }
+                .None => {
+                    for ck in st.orphan_checkpoints {
+                        if ck.run_id == run_id {
+                            out.push(ck.clone())
+                        }
+                    }
                 }
             }
-            out.sort_by({ a, b =>
-                if a.revision < b.revision { std.Ordering.Less }
-                else if a.revision > b.revision { std.Ordering.Greater }
-                else { std.Ordering.Equal }
-            })
+            if !mem_is_sorted(out) {
+                out.sort_by({ a, b =>
+                    if a.revision < b.revision { std.Ordering.Less }
+                    else if a.revision > b.revision { std.Ordering.Greater }
+                    else { std.Ordering.Equal }
+                })
+            }
             out
         })
     }
@@ -216,17 +326,18 @@ pub layer InMemoryStore: Store {
         step_key: str,
         now_ms: i64,
     ) -> bool fails { GraphError } {
+        if pause_token.is_empty() { return false }
         let res: Result<bool, GraphError> = std.sync.Shared.with_mutex(handle, { mut st =>
-            let .Some(ridx) = mem_find_run_idx(st.runs, run_id) else {
+            let .Some(ridx) = mem_run_slot(st, run_id) else {
                 return Result.Ok(false)
             }
             if !(st.runs[ridx].status is .Paused) || st.runs[ridx].current_revision != expected_revision {
                 return Result.Ok(false)
             }
-            let .Some(cidx) = mem_find_ck_idx(st.checkpoints, run_id, expected_revision) else {
+            let .Some(cidx) = mem_find_ck_in(st.run_checkpoints[ridx], expected_revision) else {
                 return Result.Ok(false)
             }
-            if st.checkpoints[cidx].pause_token != pause_token {
+            if !std.crypto.ct_eq(st.run_checkpoints[ridx][cidx].pause_token, pause_token) {
                 return Result.Ok(false)
             }
             let ck = resume_checkpoint(ResumeSpec {
@@ -239,7 +350,7 @@ pub layer InMemoryStore: Store {
                 step_key: step_key.clone(),
                 now_ms,
             })
-            st.checkpoints.push(ck)
+            st.run_checkpoints[ridx].push(ck)
             st.runs[ridx].status = .Running
             st.runs[ridx].current_revision = next_revision
             st.runs[ridx].updated_at_ms = now_ms

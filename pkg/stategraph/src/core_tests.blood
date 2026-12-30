@@ -224,3 +224,164 @@ test "pure time-travel planning enforces boundary errors and builds revert, fork
     assert chain.len() == 2 && chain[0].run_id == "r1" && chain[0].revision == 0
     assert chain[1].run_id == "r2" && chain[1].revision == 0
 }
+
+@derive(std.Json, Eq, Show)
+priv struct CounterState {
+    step: i64,
+    note: str,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Approval {
+    approved: bool,
+    reviewer: str,
+}
+
+@derive(Copy, Eq, Show)
+priv struct HandlerErr {
+    code: i64,
+}
+
+priv fn build_chain_graph_50() -> stategraph.CompiledGraph fails { stategraph.GraphError } {
+    let g = stategraph.Graph.new("chain50")
+    for i in 0..49 {
+        g = g.node("n$i")
+    }
+    g = g.node("n49", "", ["loop", "done"])
+    g = g.edge(stategraph.START, "n0")
+    for i in 0..49 {
+        let next = i + 1
+        g = g.edge("n$i", "n$next")
+    }
+    g = g.branch("n49", "loop", "n0")
+    g = g.branch("n49", "done", stategraph.END)
+    g.compile()?
+}
+
+test "RunStatus parses raw byte slices without allocation" {
+    let b_run = std.bytes.of_str("running")
+    let s_run = stategraph.RunStatus.parse(b_run.view_of())
+    assert s_run is .Some(.Running)
+    assert stategraph.RunStatus.parse("paused") is .Some(.Paused)
+    assert stategraph.RunStatus.parse(std.bytes.of_str("completed").view_of()) is .Some(.Completed)
+    assert stategraph.RunStatus.parse("failed") is .Some(.Failed)
+    assert stategraph.RunStatus.parse(std.bytes.of_str("unknown").view_of()) is .None
+    assert stategraph.RunStatus.parse_or(std.bytes.of_str("bogus").view_of(), .Failed) is .Failed
+}
+
+test "closure handlers support custom errors, resume_typed, decode_answer, and defaulted revert/fork" {
+    let g = stategraph.Graph.new("closure_flow")
+        .node("ask")
+        .node("finish")
+        .edge(stategraph.START, "ask")
+        .edge("ask", "finish")
+        .edge("finish", stategraph.END)
+        .compile()?
+
+    provide { stategraph.InMemoryStore() } {
+        let fail_err: i64 = try {
+            let _ = stategraph.start<CounterState>(
+                g,
+                "err-run",
+                CounterState { step: 0, note: "" },
+                |_, _| { fail HandlerErr { code: 42 } },
+            )?
+            0
+        } catch {
+            HandlerErr { code } => code
+            stategraph.GraphError { .. } => -1
+        }
+        assert fail_err == 42
+
+        let tag = "ok-by-closure"
+        let r1 = stategraph.start<CounterState>(
+            g,
+            "c1",
+            CounterState { step: 0, note: "" },
+            |ctx, s| {
+                if ctx.node_id == "ask" {
+                    return .Pause { state: s.clone(), reason: "approval", prompt_json: "{}" }
+                }
+                .Next { state: CounterState { step: s.step + 1, note: tag.clone() } }
+            },
+        )?
+        let tok = match r1 {
+            .Paused { pause_token, .. } => pause_token
+            .Completed { .. } => fail stategraph.GraphError { kind: .Topology, message: "expected pause" }
+        }
+
+        let r2 = stategraph.resume_typed<CounterState, Approval>(
+            g,
+            "c1",
+            tok,
+            Approval { approved: true, reviewer: "ana" },
+            |ctx, s| {
+                if ctx.node_id == "ask" {
+                    let ans = match (try ctx.decode_answer<Approval>()) {
+                        .Ok(.Some(a)) => a
+                        _ => fail HandlerErr { code: 99 }
+                    }
+                    assert ans.approved && ans.reviewer == "ana"
+                    return .Next { state: CounterState { step: s.step + 1, note: ans.reviewer } }
+                }
+                .Next { state: CounterState { step: s.step + 1, note: tag.clone() } }
+            },
+        )?
+        assert r2 is .Completed { state, .. } && state.step == 2 && state.note == "ok-by-closure"
+
+        let fk = stategraph.fork<CounterState>("c1", 0, "c2")?
+        assert fk.forked && fk.active_run_id == "c2" && fk.checkpoint.state.step == 0
+        let c2_res = stategraph.continue_run<CounterState>(
+            g,
+            "c2",
+            |ctx, s| {
+                if ctx.node_id == "ask" {
+                    return .Next { state: CounterState { step: s.step + 10, note: tag.clone() } }
+                }
+                .Next { state: CounterState { step: s.step + 1, note: tag.clone() } }
+            },
+        )?
+        assert c2_res is .Completed { state, .. } && state.step == 11
+
+        let rv = stategraph.revert<CounterState>("c1", 0)?
+        assert !rv.forked && rv.target_revision == 0 && rv.checkpoint.state.step == 0
+    }
+}
+
+test "50-node cyclic graph compiles, steps 200 times, and builds 201-node revision chain" {
+    let g = build_chain_graph_50()?
+    assert g.entry_node() == "n0"
+    assert g.has_node("n49")
+
+    let cursor = stategraph.StepCursor { node_id: "n49", steps_taken: 49u64, state_json: "{}" }
+    assert stategraph.step(g, cursor, .Completed { state_json: "{}", branch: "loop" }, 256u64)? is .Advance {
+        next_node: "n0",
+        steps_taken: 50u64,
+        ..
+    }
+
+    provide { stategraph.InMemoryStore() } {
+        let res = stategraph.start<CounterState>(
+            g,
+            "scale-run",
+            CounterState { step: 0, note: "" },
+            |ctx, s| {
+                let next_step = s.step + 1
+                if ctx.node_id == "n49" {
+                    let br = if next_step < 200 { "loop" } else { "done" }
+                    return .Next { state: CounterState { step: next_step, note: br.clone() }, branch: br }
+                }
+                .Next { state: CounterState { step: next_step, note: "" } }
+            },
+            stategraph.RunOptions { max_steps: 256u64, now_ms: .Some(1_000) },
+        )?
+        assert res is .Completed { revision: 200, state, .. } && state.step == 200
+        assert stategraph.history<CounterState>("scale-run")?.len() == 201u64
+        let lin = stategraph.inspect_lineage("scale-run")?
+        assert lin.revisions.len() == 201u64
+        let chain = stategraph.trace_revision_chain("scale-run", 200)?
+        assert chain.len() == 201u64
+        assert chain[0].revision == 0 && chain[200].revision == 200
+    }
+}
+

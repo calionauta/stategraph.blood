@@ -118,3 +118,104 @@ pub fn bench_build_lineage(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+@derive(Copy, std.Json, Eq, Show)
+priv struct BenchState {
+    step: i64,
+}
+
+priv fn sample_graph_50() -> stategraph.Graph {
+    let g = stategraph.Graph.new("chain50")
+    for i in 0..49 {
+        g = g.node("n$i")
+    }
+    g = g.node("n49", "EndGate", ["loop", "done"])
+    g = g.edge(stategraph.START, "n0")
+    for i in 0..49 {
+        let next = i + 1
+        g = g.edge("n$i", "n$next")
+    }
+    g = g.branch("n49", "loop", "n0")
+    g.branch("n49", "done", stategraph.END)
+}
+
+pub fn bench_compile_graph_50(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let g = sample_graph_50()
+        match try g.compile() {
+            .Ok(cg) => acc = acc.wrapping_add(std.text.len(cg.entry_node())),
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_step_graph_50(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let cg = match try sample_graph_50().compile() {
+        .Ok(g) => g,
+        .Err(_) => return 0u64,
+    }
+    let cursor = stategraph.StepCursor {
+        node_id: "n49",
+        steps_taken: 49u64,
+        state_json: "{\"step\":49}",
+        skip_pause_once: true,
+    }
+    while b.step() {
+        match try stategraph.step(cg, cursor, .Completed { state_json: "{\"step\":50}", branch: "done" }, 128u64) {
+            .Ok(.Complete { steps_taken, .. }) => acc = acc.wrapping_add(steps_taken),
+            _ => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_inmemory_run_50_steps(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let cg = match try sample_graph_50().compile() {
+        .Ok(g) => g,
+        .Err(_) => return 0u64,
+    }
+    while b.step() {
+        provide { stategraph.InMemoryStore() } {
+            match try stategraph.start<BenchState>(
+                cg,
+                "bench-50",
+                BenchState { step: 0 },
+                |ctx, s| {
+                    if ctx.node_id == "n49" {
+                        return .Next { state: BenchState { step: s.step + 1 }, branch: "done" }
+                    }
+                    .Next { state: BenchState { step: s.step + 1 } }
+                },
+                stategraph.RunOptions { max_steps: 64u64, now_ms: .Some(1_000) },
+            ) {
+                .Ok(.Completed { revision, .. }) => acc = acc.wrapping_add(revision.to_u64()),
+                _ => (),
+            }
+        }
+    }
+    acc
+}
+
+pub fn bench_revision_chain_200(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let cks: Vec<stategraph.CheckpointRecord> = []
+    for i in 0..200 {
+        let rev: i64 = i.to_i64()
+        let node = if rev == 0 { stategraph.START } else { "n$rev" }
+        let next = if rev == 199 { stategraph.END } else { "n${rev + 1}" }
+        let status: stategraph.RunStatus = if rev == 199 { .Completed } else { .Running }
+        cks.push(bench_ck("r1", rev, node, next, status))
+    }
+    while b.step() {
+        match try stategraph.build_revision_chain(cks, "r1", 199) {
+            .Ok(chain) => acc = acc.wrapping_add(chain.len()),
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+

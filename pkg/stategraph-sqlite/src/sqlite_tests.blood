@@ -207,3 +207,105 @@ test "sqlite RNG is seeded on open and binary snapshots round-trip via SqliteSto
     }
 }
 
+@derive(std.Json, Eq, Show)
+priv struct SqliteAnswer {
+    ok: bool,
+    reviewer: str,
+}
+
+test "sqlite commit_step rejects missing run, empty pause_token fails, and resume_typed decodes answers" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("stategraph-sqlite-v023")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.r#test.TempDir.join(dir, "sg-v023.db")?
+        let g = stategraph.Graph.new("typed_hitl")
+            .node("gate")
+            .edge(stategraph.START, "gate")
+            .edge("gate", stategraph.END)
+            .compile()?
+
+        provide { stategraph.sqlite.SqliteStore(db_path) } {
+            let missing_ck = stategraph.CheckpointRecord {
+                run_id: "missing-run",
+                revision: 1,
+                parent_run_id: "missing-run",
+                parent_revision: 0,
+                node_id: "gate",
+                next_node_id: stategraph.END,
+                branch: "",
+                status: .Completed,
+                step_key: "missing-1",
+                state_json: "{}",
+                pause_token: "",
+                pause_reason: "",
+                pause_prompt_json: "",
+                resume_answer_json: "",
+                error_text: "",
+                created_at_ms: 1_000,
+            }
+            let missing_err: Option<stategraph.GraphErrorKind> = try {
+                stategraph.Store.commit_step("missing-run", .Completed, 1, stategraph.END, 1_000, missing_ck)?
+                .None
+            } catch {
+                stategraph.GraphError { kind, .. } => .Some(kind)
+            }
+            assert missing_err is .Some(.RunNotFound)
+
+            let r1 = stategraph.start<TurnState>(
+                g,
+                "typed-1",
+                TurnState { count: 1, approved: false, note: "" },
+                |_, s| { .Pause { state: s.clone(), reason: "review", prompt_json: "{}" } },
+            )?
+            let tok = match r1 {
+                .Paused { pause_token, .. } => {
+                    assert pause_token.len() == 64
+                    pause_token
+                }
+                .Completed { .. } => fail stategraph.GraphError { kind: .Topology, message: "expected pause" }
+            }
+
+            let empty_claim = stategraph.Store.claim_pause_resume(
+                "typed-1",
+                "",
+                1,
+                2,
+                "gate",
+                "{}",
+                "{}",
+                "bad-claim",
+                2_000,
+            )?
+            assert !empty_claim
+
+            let empty_err: Option<stategraph.GraphErrorKind> = try {
+                let _ = stategraph.resume_typed<TurnState, SqliteAnswer>(
+                    g,
+                    "typed-1",
+                    "",
+                    SqliteAnswer { ok: true, reviewer: "cli" },
+                    |_, s| { .Next { state: s.clone() } },
+                )?
+                .None
+            } catch {
+                stategraph.GraphError { kind, .. } => .Some(kind)
+            }
+            assert empty_err is .Some(.PauseTokenMismatch)
+
+            let r2 = stategraph.resume_typed<TurnState, SqliteAnswer>(
+                g,
+                "typed-1",
+                tok,
+                SqliteAnswer { ok: true, reviewer: "bia" },
+                |ctx, s| {
+                    let ans = match (try ctx.decode_answer<SqliteAnswer>()) {
+                        .Ok(.Some(a)) => a
+                        _ => fail stategraph.GraphError { kind: .CodecError, message: "missing answer" }
+                    }
+                    .Next { state: TurnState { count: s.count + 1, approved: ans.ok, note: ans.reviewer } }
+                },
+            )?
+            assert r2 is .Completed { state, .. } && state.count == 2 && state.approved && state.note == "bia"
+        }
+    }
+}

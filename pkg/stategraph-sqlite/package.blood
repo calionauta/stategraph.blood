@@ -1,6 +1,6 @@
 Package {
     name: "stategraph.sqlite"
-    version: "0.2.2"
+    version: "0.2.3"
     caps: [.Clock, .Fs, .Random, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
     deps: [

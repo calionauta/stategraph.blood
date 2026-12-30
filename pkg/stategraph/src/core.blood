@@ -34,19 +34,23 @@ pub fn RunStatus.as_str(s: RunStatus) -> str {
     }
 }
 
-/// Parse a canonical persistence token into a `RunStatus`.
-pub fn RunStatus.parse(raw: str) -> Option<RunStatus> {
-    match raw {
-        "running" => .Some(.Running)
-        "paused" => .Some(.Paused)
-        "completed" => .Some(.Completed)
-        "failed" => .Some(.Failed)
-        _ => .None
+/// Parse a canonical persistence token (`[u8]` or `str`) into a `RunStatus` without allocating.
+pub fn RunStatus.parse(raw: [u8]) -> Option<RunStatus> {
+    if std.bytes.eq(raw, b"running") {
+        .Some(.Running)
+    } else if std.bytes.eq(raw, b"paused") {
+        .Some(.Paused)
+    } else if std.bytes.eq(raw, b"completed") {
+        .Some(.Completed)
+    } else if std.bytes.eq(raw, b"failed") {
+        .Some(.Failed)
+    } else {
+        .None
     }
 }
 
-/// Parse a persistence token into a `RunStatus`, returning `fallback` when unrecognized.
-pub fn RunStatus.parse_or(raw: str, fallback: RunStatus) -> RunStatus {
+/// Parse a persistence token (`[u8]` or `str`) into a `RunStatus`, returning `fallback` when unrecognized.
+pub fn RunStatus.parse_or(raw: [u8], fallback: RunStatus) -> RunStatus {
     RunStatus.parse(raw) ?? fallback
 }
 
@@ -182,14 +186,7 @@ pub struct NodeSpec {
 
 /// Duplicate a `NodeSpec`.
 pub fn NodeSpec.dup(n: NodeSpec) -> NodeSpec {
-    let copied: Vec<str> = []
-    for b in n.branches { copied.push(b.clone()) }
-    NodeSpec {
-        id: n.id.clone(),
-        label: n.label.clone(),
-        branches: move copied,
-        pause_before: n.pause_before,
-    }
+    n.clone()
 }
 
 /// Directed edge connecting `source` (optionally via `branch`) to `target`.
@@ -202,11 +199,7 @@ pub struct EdgeSpec {
 
 /// Duplicate an `EdgeSpec`.
 pub fn EdgeSpec.dup(e: EdgeSpec) -> EdgeSpec {
-    EdgeSpec {
-        source: e.source.clone(),
-        branch: e.branch.clone(),
-        target: e.target.clone(),
-    }
+    e.clone()
 }
 
 /// Fluent builder for cyclic state graphs with declared branches and optional dynamic jumps.
@@ -217,12 +210,15 @@ pub struct Graph {
     pub allow_dynamic_jumps: bool = false,
 }
 
-/// Validated, immutable compiled state graph used by both Sans-I/O callers and the standalone runner.
+/// Validated, immutable compiled state graph with O(1) node and edge lookup indices.
 pub struct CompiledGraph {
     pub name: str,
     pub allow_dynamic_jumps: bool,
+    priv entry_node_id: str,
     priv nodes: Vec<NodeSpec>,
-    priv edges: Vec<EdgeSpec>,
+    priv node_index: std.Map<str, u64>,
+    priv default_next_by_idx: Vec<str>,
+    priv branch_edges_by_idx: Vec<Vec<(str, str)>>,
 }
 
 /// Create a new `Graph` builder with the given name.
@@ -267,245 +263,333 @@ pub fn Graph.branch(move g: Graph, source: str, branch: str, target: str) -> Gra
     move g
 }
 
-priv fn str_contains(xs: Vec<str>, target: str) -> bool {
-    for x in xs {
-        if x == target { return true }
+priv fn topo_err(message: str) -> GraphError {
+    GraphError { kind: .Topology, message: message.clone() }
+}
+
+priv fn vertex_id_of(node_index: std.Map<str, u64>, start_idx: u64, end_idx: u64, id: str) -> Option<u64> {
+    if id == START {
+        .Some(start_idx)
+    } else if id == END {
+        .Some(end_idx)
+    } else {
+        match (try node_index.get_str(id)) {
+            .Ok(idx) => .Some(idx)
+            .Err(_) => .None
+        }
+    }
+}
+
+priv fn vertex_name_of(nodes: Vec<NodeSpec>, idx: u64, start_idx: u64) -> str {
+    if idx < start_idx {
+        nodes[idx].id.clone()
+    } else if idx == start_idx {
+        START
+    } else {
+        END
+    }
+}
+
+priv fn branch_edges_has(edges: Vec<(str, str)>, branch: str) -> bool {
+    for pair in edges {
+        if pair.0 == branch {
+            return true
+        }
     }
     false
 }
 
-priv fn find_edge_target(edges: Vec<EdgeSpec>, source: str, branch: str) -> Option<str> {
-    for e in edges {
-        if e.source == source && e.branch == branch {
-            return .Some(e.target.clone())
+priv fn branch_edges_find(edges: Vec<(str, str)>, branch: str) -> Option<str> {
+    for pair in edges {
+        if pair.0 == branch {
+            return .Some(pair.1.clone())
         }
     }
     .None
 }
 
-priv fn find_node(nodes: Vec<NodeSpec>, id: str) -> Option<NodeSpec> {
-    for n in nodes {
-        if n.id == id {
-            return .Some(n.dup())
-        }
-    }
-    .None
-}
-
-priv fn reachable_nodes(edges: Vec<EdgeSpec>, reverse: bool) -> Vec<str> {
-    let seen: Vec<str> = [if reverse { END.clone() } else { START.clone() }]
-    let i: u64 = 0
-    while i < seen.len() {
-        let cur = seen[i].clone()
-        for e in edges {
-            let a = if reverse { e.target.clone() } else { e.source.clone() }
-            let b = if reverse { e.source.clone() } else { e.target.clone() }
-            if a == cur && !str_contains(seen, b) {
-                seen.push(b)
+priv fn reachable_indices(adj: Vec<Vec<u64>>, root_idx: u64, total: u64) -> Vec<bool> {
+    let seen: Vec<bool> = []
+    for _ in 0u64..total { seen.push(false) }
+    let queue: Vec<u64> = [root_idx]
+    seen[root_idx] = true
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1u64
+        for nxt in adj[cur] {
+            if !seen[nxt] {
+                seen[nxt] = true
+                queue.push(nxt)
             }
         }
-        i += 1u64
     }
     seen
 }
 
-priv fn validate_node_branches(n: NodeSpec, edges: Vec<EdgeSpec>) fails { GraphError } {
-    let seen_b: Vec<str> = []
-    for b in n.branches {
-        if b.trim().is_empty() || str_contains(seen_b, b) {
-            fail GraphError { kind: .Topology, message: "invalid or duplicate branch '$b' on node '${n.id}'" }
-        }
-        seen_b.push(b.clone())
-        if find_edge_target(edges, n.id, b) is .None {
-            fail GraphError { kind: .Topology, message: "missing edge for branch '$b' on node '${n.id}'" }
-        }
-    }
-    if seen_b.is_empty() && find_edge_target(edges, n.id, "") is .None {
-        fail GraphError { kind: .Topology, message: "missing outgoing edge from node '${n.id}'" }
-    }
-}
-
-priv fn validate_nodes(nodes: Vec<NodeSpec>, edges: Vec<EdgeSpec>) -> Vec<str> fails { GraphError } {
-    if nodes.is_empty() {
-        fail GraphError { kind: .Topology, message: "graph requires at least one node" }
-    }
-    let all_ids: Vec<str> = [START.clone(), END.clone()]
-    for n in nodes {
-        if n.id.trim().is_empty() || str_contains(all_ids, n.id) {
-            fail GraphError { kind: .Topology, message: "invalid or duplicate node id '${n.id}'" }
-        }
-        all_ids.push(n.id.clone())
-        validate_node_branches(n, edges)?
-    }
-    all_ids
-}
-
-priv fn validate_edge_branch(nodes: Vec<NodeSpec>, e: EdgeSpec) fails { GraphError } {
-    if e.source == START && !e.branch.is_empty() {
-        fail GraphError { kind: .Topology, message: "START must have a single unconditional edge" }
-    }
-    if find_node(nodes, e.source) is .Some(ns) {
-        let ok = if ns.branches.is_empty() {
-            e.branch.is_empty()
-        } else {
-            str_contains(ns.branches, e.branch)
-        }
-        if !ok {
-            fail GraphError { kind: .Topology, message: "unexpected branch '${e.branch}' on node '${e.source}'" }
-        }
-    }
-}
-
-priv fn validate_edges(nodes: Vec<NodeSpec>, edges: Vec<EdgeSpec>, all_ids: Vec<str>) fails { GraphError } {
-    if find_edge_target(edges, START, "") is .None {
-        fail GraphError { kind: .Topology, message: "missing outgoing edge from START" }
-    }
-    for i in 0..edges.len() {
-        let e = edges[i]
-        if !str_contains(all_ids, e.source) || !str_contains(all_ids, e.target) {
-            fail GraphError { kind: .Topology, message: "edge references unknown node '${e.source}' -> '${e.target}'" }
-        }
-        if e.source == END || e.target == START {
-            fail GraphError { kind: .Topology, message: "illegal edge '${e.source}' -> '${e.target}'" }
-        }
-        validate_edge_branch(nodes, e)?
-        for j in 0..i {
-            let prev = edges[j]
-            if prev.source == e.source && prev.branch == e.branch {
-                fail GraphError { kind: .Topology, message: "ambiguous duplicate edge from '${e.source}' on branch '${e.branch}'" }
-            }
-        }
-    }
-}
-
-priv fn validate_reachability(edges: Vec<EdgeSpec>, all_ids: Vec<str>, allow_dynamic_jumps: bool) fails { GraphError } {
-    let fwd = reachable_nodes(edges, false)
+priv fn check_reachability(
+    nodes: Vec<NodeSpec>,
+    fwd_adj: Vec<Vec<u64>>,
+    bwd_adj: Vec<Vec<u64>>,
+    start_idx: u64,
+    end_idx: u64,
+    allow_dynamic_jumps: bool,
+) -> Option<GraphError> {
+    let total = start_idx + 2u64
+    let fwd = reachable_indices(fwd_adj, start_idx, total)
     if allow_dynamic_jumps {
-        if !str_contains(fwd, END) {
-            fail GraphError { kind: .Topology, message: "graph has no terminal path from START to END" }
+        if !fwd[end_idx] {
+            return .Some(topo_err("graph has no terminal path from START to END"))
+        }
+        return .None
+    }
+    let bwd = reachable_indices(bwd_adj, end_idx, total)
+    for i in 0u64..total {
+        if !fwd[i] {
+            let id = vertex_name_of(nodes, i, start_idx)
+            return .Some(topo_err("unreachable node '$id' from START"))
+        }
+        if !bwd[i] {
+            let id = vertex_name_of(nodes, i, start_idx)
+            return .Some(topo_err("dead-end node or cycle '$id' cannot reach END"))
+        }
+    }
+    .None
+}
+
+priv struct IndexedBuilder {
+    nodes: Vec<NodeSpec>,
+    node_index: std.Map<str, u64>,
+    branch_sets: Vec<std.Set<str>>,
+    default_next_by_idx: Vec<str>,
+    branch_edges_by_idx: Vec<Vec<(str, str)>>,
+    fwd_adj: Vec<Vec<u64>>,
+    bwd_adj: Vec<Vec<u64>>,
+    entry_node_id: str,
+    start_idx: u64,
+    end_idx: u64,
+}
+
+priv fn new_indexed_builder(node_count: u64) -> IndexedBuilder {
+    let total = node_count + 2u64
+    let fwd_adj: Vec<Vec<u64>> = []
+    let bwd_adj: Vec<Vec<u64>> = []
+    for _ in 0u64..total {
+        fwd_adj.push([])
+        bwd_adj.push([])
+    }
+    IndexedBuilder {
+        nodes: [],
+        node_index: std.Map.with_capacity<str, u64>(node_count),
+        branch_sets: [],
+        default_next_by_idx: [],
+        branch_edges_by_idx: [],
+        fwd_adj,
+        bwd_adj,
+        entry_node_id: "",
+        start_idx: node_count,
+        end_idx: node_count + 1u64,
+    }
+}
+
+priv fn record_node(mut b: IndexedBuilder, n: NodeSpec, mut errs: Vec<GraphError>, fail_fast: bool) -> bool {
+    let invalid_id = n.id.trim().is_empty() || n.id == START || n.id == END || b.node_index.contains_str(n.id)
+    if invalid_id {
+        errs.push(topo_err("invalid or duplicate node id '${n.id}'"))
+        if fail_fast { return false }
+    }
+    let idx = b.nodes.len()
+    if !invalid_id {
+        b.node_index.insert(n.id.clone(), idx)
+    }
+    let bset: std.Set<str> = if n.branches.is_empty() {
+        std.Set.new<str>()
+    } else {
+        std.Set.with_capacity<str>(n.branches.len())
+    }
+    for br in n.branches {
+        if br.trim().is_empty() || !bset.insert_str_view(br) {
+            errs.push(topo_err("invalid or duplicate branch '$br' on node '${n.id}'"))
+            if fail_fast { return false }
+        }
+    }
+    b.nodes.push(n.clone())
+    b.branch_sets.push(move bset)
+    b.default_next_by_idx.push("")
+    b.branch_edges_by_idx.push([])
+    true
+}
+
+priv fn record_node_edge(mut b: IndexedBuilder, src_idx: u64, e: EdgeSpec, mut errs: Vec<GraphError>) {
+    if b.branch_sets[src_idx].is_empty() {
+        if !e.branch.is_empty() {
+            errs.push(topo_err("unexpected branch '${e.branch}' on node '${e.source}'"))
+        } else if !b.default_next_by_idx[src_idx].is_empty() {
+            errs.push(topo_err("ambiguous duplicate edge from '${e.source}' on branch '${e.branch}'"))
+        } else {
+            b.default_next_by_idx[src_idx] = e.target.clone()
         }
         return
     }
-    let bwd = reachable_nodes(edges, true)
-    for id in all_ids {
-        if !str_contains(fwd, id) {
-            fail GraphError { kind: .Topology, message: "unreachable node '$id' from START" }
-        }
-        if !str_contains(bwd, id) {
-            fail GraphError { kind: .Topology, message: "dead-end node or cycle '$id' cannot reach END" }
-        }
+    if !b.branch_sets[src_idx].contains_str(e.branch) {
+        errs.push(topo_err("unexpected branch '${e.branch}' on node '${e.source}'"))
+    } else if branch_edges_has(b.branch_edges_by_idx[src_idx], e.branch) {
+        errs.push(topo_err("ambiguous duplicate edge from '${e.source}' on branch '${e.branch}'"))
+    } else {
+        b.branch_edges_by_idx[src_idx].push((e.branch.clone(), e.target.clone()))
     }
 }
 
-/// Validate topology and compile the graph.
+priv fn record_edge(mut b: IndexedBuilder, e: EdgeSpec, mut errs: Vec<GraphError>, fail_fast: bool) -> bool {
+    let before = errs.len()
+    let .Some(src_idx) = vertex_id_of(b.node_index, b.start_idx, b.end_idx, e.source) else {
+        errs.push(topo_err("edge references unknown node '${e.source}' -> '${e.target}'"))
+        return !fail_fast
+    }
+    let .Some(dst_idx) = vertex_id_of(b.node_index, b.start_idx, b.end_idx, e.target) else {
+        errs.push(topo_err("edge references unknown node '${e.source}' -> '${e.target}'"))
+        return !fail_fast
+    }
+    if src_idx == b.end_idx || dst_idx == b.start_idx {
+        errs.push(topo_err("illegal edge '${e.source}' -> '${e.target}'"))
+        if fail_fast { return false }
+    }
+    if src_idx == b.start_idx {
+        if !e.branch.is_empty() {
+            errs.push(topo_err("START must have a single unconditional edge"))
+        } else if !b.entry_node_id.is_empty() {
+            errs.push(topo_err("ambiguous duplicate edge from '${e.source}' on branch '${e.branch}'"))
+        } else {
+            b.entry_node_id = e.target.clone()
+        }
+    } else if src_idx < b.nodes.len() {
+        record_node_edge(mut b, src_idx, e, mut errs)
+    }
+    b.fwd_adj[src_idx].push(dst_idx)
+    b.bwd_adj[dst_idx].push(src_idx)
+    !(fail_fast && errs.len() > before)
+}
+
+priv fn check_node_missing_branches(
+    node_id: str,
+    branches: Vec<str>,
+    branch_edges: Vec<(str, str)>,
+    mut errs: Vec<GraphError>,
+    fail_fast: bool,
+) -> bool {
+    for br in branches {
+        if !branch_edges_has(branch_edges, br) {
+            errs.push(topo_err("missing edge for branch '$br' on node '$node_id'"))
+            if fail_fast { return false }
+        }
+    }
+    true
+}
+
+priv fn check_missing_outgoing(b: IndexedBuilder, mut errs: Vec<GraphError>, fail_fast: bool) -> bool {
+    if b.entry_node_id.is_empty() {
+        errs.push(topo_err("missing outgoing edge from START"))
+        if fail_fast { return false }
+    }
+    for i in 0u64..b.nodes.len() {
+        let n = b.nodes[i]
+        if b.branch_sets[i].is_empty() {
+            if b.default_next_by_idx[i].is_empty() {
+                errs.push(topo_err("missing outgoing edge from node '${n.id}'"))
+                if fail_fast { return false }
+            }
+        } else if b.branch_edges_by_idx[i].len() < b.branch_sets[i].len() {
+            if !check_node_missing_branches(n.id, n.branches, b.branch_edges_by_idx[i], mut errs, fail_fast) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn build_graph(g: Graph, fail_fast: bool) -> (IndexedBuilder, Vec<GraphError>) {
+    let errs: Vec<GraphError> = []
+    if g.name.trim().is_empty() {
+        errs.push(topo_err("graph name must not be empty"))
+        if fail_fast { return (new_indexed_builder(0u64), errs) }
+    }
+    if g.nodes.is_empty() {
+        errs.push(topo_err("graph requires at least one node"))
+        return (new_indexed_builder(0u64), errs)
+    }
+    let b = new_indexed_builder(g.nodes.len())
+    for n in g.nodes {
+        if !record_node(mut b, n, mut errs, fail_fast) {
+            return (b, errs)
+        }
+    }
+    for e in g.edges {
+        if !record_edge(mut b, e, mut errs, fail_fast) {
+            return (b, errs)
+        }
+    }
+    if !check_missing_outgoing(b, mut errs, fail_fast) {
+        return (b, errs)
+    }
+    if check_reachability(b.nodes, b.fwd_adj, b.bwd_adj, b.start_idx, b.end_idx, g.allow_dynamic_jumps) is .Some(err) {
+        errs.push(err)
+    }
+    (b, errs)
+}
+
+/// Validate topology in O(V + E) and compile the graph into an O(1)-indexed `CompiledGraph`.
 /// Cycles are allowed; strict mode rejects unreachable or dead-end nodes, while dynamic-jump mode
 /// requires at least one terminal path from `START` to `END`.
 pub fn Graph.compile(g: Graph) -> CompiledGraph fails { GraphError } {
-    if g.name.trim().is_empty() {
-        fail GraphError { kind: .Topology, message: "graph name must not be empty" }
+    let (b, errs) = build_graph(g, true)
+    if !errs.is_empty() {
+        fail errs[0].clone()
     }
-    let all_ids = validate_nodes(g.nodes, g.edges)?
-    validate_edges(g.nodes, g.edges, all_ids)?
-    validate_reachability(g.edges, all_ids, g.allow_dynamic_jumps)?
-    let out_nodes: Vec<NodeSpec> = []
-    for n in g.nodes { out_nodes.push(n.dup()) }
-    let out_edges: Vec<EdgeSpec> = []
-    for e in g.edges { out_edges.push(e.dup()) }
     CompiledGraph {
         name: g.name.clone(),
         allow_dynamic_jumps: g.allow_dynamic_jumps,
-        nodes: move out_nodes,
-        edges: move out_edges,
-    }
-}
-
-priv fn collect_node_errors(n: NodeSpec, edges: Vec<EdgeSpec>, mut errs: Vec<GraphError>) {
-    let seen_b: Vec<str> = []
-    for b in n.branches {
-        if b.trim().is_empty() || str_contains(seen_b, b) {
-            errs.push(GraphError { kind: .Topology, message: "invalid or duplicate branch '$b' on node '${n.id}'" })
-        } else {
-            seen_b.push(b.clone())
-            if find_edge_target(edges, n.id, b) is .None {
-                errs.push(GraphError { kind: .Topology, message: "missing edge for branch '$b' on node '${n.id}'" })
-            }
-        }
-    }
-    if seen_b.is_empty() && find_edge_target(edges, n.id, "") is .None {
-        errs.push(GraphError { kind: .Topology, message: "missing outgoing edge from node '${n.id}'" })
-    }
-}
-
-priv fn collect_edge_errors(nodes: Vec<NodeSpec>, edges: Vec<EdgeSpec>, all_ids: Vec<str>, mut errs: Vec<GraphError>) {
-    if find_edge_target(edges, START, "") is .None {
-        errs.push(GraphError { kind: .Topology, message: "missing outgoing edge from START" })
-    }
-    for i in 0..edges.len() {
-        let e = edges[i]
-        if !str_contains(all_ids, e.source) || !str_contains(all_ids, e.target) {
-            errs.push(GraphError { kind: .Topology, message: "edge references unknown node '${e.source}' -> '${e.target}'" })
-            continue
-        }
-        if e.source == END || e.target == START {
-            errs.push(GraphError { kind: .Topology, message: "illegal edge '${e.source}' -> '${e.target}'" })
-        }
-        if (try validate_edge_branch(nodes, e)) is .Err(err) {
-            errs.push(err)
-        }
-        for j in 0..i {
-            let prev = edges[j]
-            if prev.source == e.source && prev.branch == e.branch {
-                errs.push(GraphError { kind: .Topology, message: "ambiguous duplicate edge from '${e.source}' on branch '${e.branch}'" })
-            }
-        }
+        entry_node_id: b.entry_node_id,
+        nodes: move b.nodes,
+        node_index: move b.node_index,
+        default_next_by_idx: move b.default_next_by_idx,
+        branch_edges_by_idx: move b.branch_edges_by_idx,
     }
 }
 
 /// Validate graph topology and return all detected errors in one pass (empty means valid).
 /// Use `compile()` when fail-fast compilation into `CompiledGraph` is preferred.
 pub fn Graph.validate_all(g: Graph) -> Vec<GraphError> {
-    let errs: Vec<GraphError> = []
-    if g.name.trim().is_empty() {
-        errs.push(GraphError { kind: .Topology, message: "graph name must not be empty" })
-    }
-    if g.nodes.is_empty() {
-        errs.push(GraphError { kind: .Topology, message: "graph requires at least one node" })
-        return errs
-    }
-    let all_ids: Vec<str> = [START.clone(), END.clone()]
-    for n in g.nodes {
-        if n.id.trim().is_empty() || str_contains(all_ids, n.id) {
-            errs.push(GraphError { kind: .Topology, message: "invalid or duplicate node id '${n.id}'" })
-        } else {
-            all_ids.push(n.id.clone())
-        }
-        collect_node_errors(n, g.edges, mut errs)
-    }
-    collect_edge_errors(g.nodes, g.edges, all_ids, mut errs)
-    if (try validate_reachability(g.edges, all_ids, g.allow_dynamic_jumps)) is .Err(err) {
-        errs.push(err)
-    }
+    let (_, errs) = build_graph(g, false)
     errs
 }
 
 /// Return the entry node ID targeted by `START`.
 pub fn CompiledGraph.entry_node(g: CompiledGraph) -> str {
-    find_edge_target(g.edges, START, "") ?? ""
+    g.entry_node_id.clone()
 }
 
-/// Return true if `id` is a declared non-sentinel node in `g`.
+/// Return true if `id` is a declared non-sentinel node in `g` (O(1), zero allocations).
 pub fn CompiledGraph.has_node(g: CompiledGraph, id: str) -> bool {
-    find_node(g.nodes, id) is .Some(_)
+    g.node_index.contains_str(id)
 }
 
-/// Look up a copy of `NodeSpec` by node ID.
+/// Look up a copy of `NodeSpec` by node ID in O(1).
 pub fn CompiledGraph.node(g: CompiledGraph, id: str) -> Option<NodeSpec> {
-    find_node(g.nodes, id)
+    match (try g.node_index.get_str(id)) {
+        .Ok(idx) => .Some(g.nodes[idx].clone())
+        .Err(_) => .None
+    }
 }
 
-/// Return the unconditional outgoing target for `node_id`, or `""` if the node uses branches.
+/// Return the unconditional outgoing target for `node_id` in O(1), or `""` if the node uses branches.
 pub fn CompiledGraph.default_next(g: CompiledGraph, node_id: str) -> str {
-    find_edge_target(g.edges, node_id, "") ?? ""
+    if node_id == START {
+        return g.entry_node_id.clone()
+    }
+    match (try g.node_index.get_str(node_id)) {
+        .Ok(idx) => g.default_next_by_idx[idx].clone()
+        .Err(_) => ""
+    }
 }
 
 /// Resolve the next node from `node_id` using an optional validated dynamic target or branch edge.
@@ -528,7 +612,23 @@ pub fn CompiledGraph.resolve_next(
         }
         return dt.clone()
     }
-    match find_edge_target(g.edges, node_id, branch) {
+    if node_id == START && branch.is_empty() {
+        if !g.entry_node_id.is_empty() {
+            return g.entry_node_id.clone()
+        }
+        fail GraphError { kind: .UnknownBranch, message: "no edge from '$node_id' for branch '$branch'" }
+    }
+    let .Ok(nidx) = (try g.node_index.get_str(node_id)) else {
+        fail GraphError { kind: .UnknownBranch, message: "no edge from '$node_id' for branch '$branch'" }
+    }
+    if branch.is_empty() {
+        let next = g.default_next_by_idx[nidx]
+        if !next.is_empty() {
+            return next.clone()
+        }
+        fail GraphError { kind: .UnknownBranch, message: "no edge from '$node_id' for branch '$branch'" }
+    }
+    match branch_edges_find(g.branch_edges_by_idx[nidx], branch) {
         .Some(target) => target
         .None => fail GraphError { kind: .UnknownBranch, message: "no edge from '$node_id' for branch '$branch'" }
     }
@@ -582,16 +682,16 @@ priv fn step_enter(g: CompiledGraph, cursor: StepCursor, max_steps: u64) -> Step
             state_json: cursor.state_json.clone(),
         }
     }
-    let .Some(spec) = g.node(cursor.node_id) else {
+    let .Ok(idx) = (try g.node_index.get_str(cursor.node_id)) else {
         fail GraphError { kind: .UnknownNode, message: "unknown node '${cursor.node_id}' in graph '${g.name}'" }
     }
     if cursor.steps_taken >= max_steps {
         fail GraphError { kind: .MaxStepsExceeded, message: "graph '${g.name}' exceeded max_steps ($max_steps) at node '${cursor.node_id}'" }
     }
-    if spec.pause_before && !cursor.skip_pause_once {
+    if g.nodes[idx].pause_before && !cursor.skip_pause_once {
         return .Pause {
-            node_id: spec.id.clone(),
-            next_node_id: g.default_next(spec.id),
+            node_id: g.nodes[idx].id.clone(),
+            next_node_id: g.default_next_by_idx[idx].clone(),
             steps_taken: cursor.steps_taken,
             reason: "pause_before",
             prompt_json: "{}",
@@ -599,7 +699,7 @@ priv fn step_enter(g: CompiledGraph, cursor: StepCursor, max_steps: u64) -> Step
         }
     }
     .RunNode {
-        node_id: spec.id,
+        node_id: g.nodes[idx].id.clone(),
         steps_taken: cursor.steps_taken,
         state_json: cursor.state_json.clone(),
     }

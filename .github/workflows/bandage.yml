@@ -33,6 +33,7 @@ jobs:
           blood pkg fetch
           blood --frozen check
           blood test
+          blood lint pkg/stategraph/src/*.blood pkg/stategraph-sqlite/src/*.blood
       - name: Install bandage v0.2.0
         run: |
           curl -fsSLO https://github.com/anveld-dev/bandage/releases/download/v0.2.0/bandage-linux-x86_64.tar.gz

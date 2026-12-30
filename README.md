@@ -2,8 +2,8 @@
 
 Standalone pure-Blood cyclic **StateGraph** engine split into a strict **zero-dependency, zero-capability** core (`pkg/stategraph`, `deps: []`, `caps: []`) and an optional SQLite WAL adapter (`pkg/stategraph-sqlite`, `deps: [stategraph, bsqlite]`).
 
-- **`pkg/stategraph` (`stategraph`)**: `SCHEMA_VERSION`, `migrations()`, `SCHEMA_SQL`, `Graph`, `Graph.validate_all()`, `CompiledGraph`, `step()`, `plan_time_travel()`, `build_lineage()`, `build_revision_chain()`, `Store` service interface, zero-cap `start`/`resume`/`continue_run`/`revert`/`fork`, `InMemoryStore`, `FaultyStore`, `assert_trace()`, typed `GraphError` with `.code()` and `.hint()`, `pkg/verify` deterministic simulation tests, and `blood bench` micro-benchmarks.
-- **`pkg/stategraph-sqlite` (`stategraph.sqlite`)**: `apply_migrations()`, `SqliteStore` (disk/WAL, seeds per-connection `bsqlite` RNG for Blood `0.0.27+`), `export_sqlite_bytes()`, and `SqliteStoreFromBytes` (in-memory SQLite snapshot store via `bsqlite.Database.open_memory_with_key`), implementing atomic single-transaction `commit_new_run`, `commit_step`, and `claim_pause_resume` (`BEGIN IMMEDIATE ... COMMIT`), wall-clock timestamps, and 256-bit CSPRNG pause tokens.
+- **`pkg/stategraph` (`stategraph`)**: `SCHEMA_VERSION`, `migrations()`, `SCHEMA_SQL`, `Graph`, `Graph.validate_all()`, `CompiledGraph` (O(V+E) compilation, O(1) indexed stepping), `step()`, `plan_time_travel()`, `build_lineage()`, `build_revision_chain()` (O(N) indexed for chains >16), `Store` service interface, zero-cap `start`/`resume`/`resume_typed`/`continue_run`/`revert`/`fork`, zero-alloc `[u8]` `RunStatus.parse`, `InMemoryStore` (O(1) run lookup, per-run checkpoint buckets, SIMD hex tokens, constant-time `std.crypto.ct_eq`), `FaultyStore`, `assert_trace()`, typed `GraphError` with `.code()` and `.hint()`, `pkg/verify` deterministic simulation tests, and `blood bench` micro-benchmarks.
+- **`pkg/stategraph-sqlite` (`stategraph.sqlite`)**: `apply_migrations()`, `SqliteStore` (disk/WAL, seeds per-connection `bsqlite` RNG for Blood `0.0.27+`), `export_sqlite_bytes()`, and `SqliteStoreFromBytes` (in-memory SQLite snapshot store via `bsqlite.Database.open_memory_with_key`), implementing atomic single-transaction `commit_new_run`, `commit_step` (with `RunNotFound` rollback), and `claim_pause_resume` (`BEGIN IMMEDIATE ... COMMIT`, rejecting empty tokens with constant-time `std.crypto.ct_eq`), zero-alloc cell status decoding, module-level SQL constants, wall-clock timestamps, and SIMD-hex 256-bit CSPRNG pause tokens.
 
 ## Installation
 
@@ -12,7 +12,7 @@ Standalone pure-Blood cyclic **StateGraph** engine split into a strict **zero-de
 ```blood
 Dep {
     name: "stategraph"
-    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.2", path: "pkg/stategraph" }
+    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.3", path: "pkg/stategraph" }
     caps: []
 }
 ```
@@ -22,12 +22,12 @@ Dep {
 ```blood
 Dep {
     name: "stategraph"
-    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.2", path: "pkg/stategraph" }
+    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.3", path: "pkg/stategraph" }
     caps: []
 }
 Dep {
     name: "stategraph.sqlite"
-    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.2", path: "pkg/stategraph-sqlite" }
+    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.3", path: "pkg/stategraph-sqlite" }
     caps: [.Clock, .Fs, .Random, .Stdio]
 }
 ```
@@ -58,6 +58,14 @@ provide { stategraph.InMemoryStore } {
 }
 ```
 
+### `v0.2.3` Ergonomics & Performance
+
+- **Capturing closures & polymorphic errors**: `start`, `resume`, `resume_typed`, and `continue_run` accept `handler: |StepCtx, S| -> StepOutcome<S> fails E` and propagate `fails { GraphError, E }`, while remaining compatible with bare `fn` handlers.
+- **Typed HITL resume**: `resume_typed<S, A>(...)` encodes typed `@derive(std.Json)` answers, and `StepCtx.decode_answer<A>()` decodes them directly from bytes.
+- **Defaulted time-travel options**: `revert<S>(run_id, rev)` and `fork<S>(source_run_id, rev, new_run_id)` default `options` when strict defaults suffice.
+- **Hot-path caching**: `drive_run` keeps the latest checkpoint and decoded state in memory across `.Advance`/`.Complete`/`.Pause` transitions instead of reloading and decoding from `Store` on every step.
+- **Blood `0.0.28` native primitives**: zero-alloc `[u8]` `RunStatus.parse` / `parse_or`, `std.json.decode_bytes`, `std.crypto.ct_eq` constant-time pause-token checks (rejecting empty tokens), and SIMD `std.enc.hex_32` / `std.enc.hex_str`.
+
 ## Error Contract & Accumulating Validation
 
 - `Graph.compile()` fails fast on the first topology violation.
@@ -67,6 +75,21 @@ provide { stategraph.InMemoryStore } {
 ## Versioned Migrations
 
 `stategraph.migrations()` returns ordered, idempotent `Migration` entries (`SCHEMA_VERSION = 1`), and `stategraph.SCHEMA_SQL` remains the single DDL source of truth for both `stategraph.sqlite.apply_migrations()` and external single-DB embedders such as [`calionauta/dag.blood`](https://github.com/calionauta/dag.blood).
+
+## Benchmarks
+
+Measured with `blood bench --samples 30` (`-O3`, Blood `0.0.28`):
+
+| Benchmark | `v0.2.2` median (p95) | `v0.2.3` median (p95) | Change |
+| --- | ---: | ---: | ---: |
+| `bench_compile_graph` (3-node) | 1862.2 ns (1974.8 ns) | 1765.7 ns (1879.1 ns) | -5.2% |
+| `bench_step_pure` (3-node) | 126.4 ns (158.8 ns) | 99.33 ns (103.7 ns) | -21.4% |
+| `bench_plan_time_travel` | 395.7 ns (444.4 ns) | 391.0 ns (444.5 ns) | -1.2% |
+| `bench_build_lineage` | 223.5 ns (226.8 ns) | 221.1 ns (274.4 ns) | -1.1% |
+| `bench_compile_graph_50` (50-node) | — | 20869 ns (21859 ns) | new |
+| `bench_step_graph_50` (50-node) | — | 102.2 ns (105.6 ns) | new (matches 3-node O(1) step) |
+| `bench_inmemory_run_50_steps` | — | 34514 ns (42811 ns) | new (~690 ns/step incl. JSON) |
+| `bench_revision_chain_200` | — | 45352 ns (49085 ns) | new |
 
 ## Verification
 

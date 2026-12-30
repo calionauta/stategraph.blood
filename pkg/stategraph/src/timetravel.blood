@@ -387,20 +387,41 @@ pub fn build_lineage(
     }
 }
 
-priv fn find_checkpoint(rows: Vec<CheckpointRecord>, run_id: str, revision: i64) -> Option<CheckpointRecord> {
-    for ck in rows {
-        if ck.run_id == run_id && ck.revision == revision {
-            return .Some(ck.dup())
+priv fn find_checkpoint_idx(rows: Vec<CheckpointRecord>, run_id: str, revision: i64) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].run_id == run_id && rows[i].revision == revision {
+            return .Some(i)
         }
     }
     .None
 }
 
-priv fn seen_key(keys: Vec<str>, target: str) -> bool {
-    for k in keys {
-        if k == target { return true }
+priv fn build_checkpoint_index(rows: Vec<CheckpointRecord>) -> std.Map<str, u64> {
+    let idx_map: std.Map<str, u64> = std.Map.with_capacity<str, u64>(rows.len())
+    for i in 0..rows.len() {
+        let key = "${rows[i].run_id}:${rows[i].revision}"
+        if !idx_map.contains_str(key) {
+            idx_map.insert(key, i)
+        }
     }
-    false
+    idx_map
+}
+
+priv fn lookup_checkpoint_idx(
+    rows: Vec<CheckpointRecord>,
+    use_map: bool,
+    idx_map: std.Map<str, u64>,
+    run_id: str,
+    revision: i64,
+) -> Option<u64> {
+    if !use_map {
+        return find_checkpoint_idx(rows, run_id, revision)
+    }
+    let key = "$run_id:$revision"
+    match (try idx_map.get_str(key)) {
+        .Ok(idx) => .Some(idx)
+        .Err(_) => .None
+    }
 }
 
 /// Trace the causal checkpoint chain ending at `(run_id, from_revision)` purely over loaded rows.
@@ -416,31 +437,31 @@ pub fn build_revision_chain(
     if from_revision < 0 {
         fail GraphError { kind: .RevisionNotFound, message: "invalid revision $from_revision for run '$run_id'" }
     }
+    let use_map = checkpoints.len() > 16u64
+    let idx_map: std.Map<str, u64> = if use_map {
+        build_checkpoint_index(checkpoints)
+    } else {
+        std.Map.new<str, u64>()
+    }
     let reversed: Vec<RevisionNode> = []
-    let visited: Vec<str> = []
+    let visited: std.Set<u64> = std.Set.new<u64>()
     let cur_run = run_id.clone()
     let cur_rev = from_revision
     let steps: i64 = 0
     while !cur_run.is_empty() && cur_rev >= 0 && steps < MAX_CHAIN_LENGTH {
-        let key = "$cur_run:$cur_rev"
-        if seen_key(visited, key) { break }
-        visited.push(key)
-        let .Some(ck) = find_checkpoint(checkpoints, cur_run, cur_rev) else {
+        let .Some(idx) = lookup_checkpoint_idx(checkpoints, use_map, idx_map, cur_run, cur_rev) else {
             if steps == 0 {
                 fail GraphError { kind: .RevisionNotFound, message: "run '$cur_run' has no revision $cur_rev" }
             }
             break
         }
+        if !visited.insert(idx) { break }
+        let ck = checkpoints[idx]
         reversed.push(checkpoint_to_revision_node(ck))
         cur_run = ck.parent_run_id.clone()
         cur_rev = ck.parent_revision
         steps += 1
     }
-    let out: Vec<RevisionNode> = []
-    let i = reversed.len()
-    while i > 0u64 {
-        i -= 1u64
-        out.push(reversed[i].clone())
-    }
-    out
+    reversed.reverse()
+    reversed
 }
