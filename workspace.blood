@@ -1,4 +1,4 @@
 Workspace {
     members: ["pkg/stategraph", "pkg/stategraph-sqlite", "bench"]
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
 }

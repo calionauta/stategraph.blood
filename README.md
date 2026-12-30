@@ -12,7 +12,7 @@ Standalone pure-Blood cyclic **StateGraph** engine split into a strict **zero-de
 ```blood
 Dep {
     name: "stategraph"
-    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.0", path: "pkg/stategraph" }
+    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.1", path: "pkg/stategraph" }
     caps: []
 }
 ```
@@ -22,12 +22,12 @@ Dep {
 ```blood
 Dep {
     name: "stategraph"
-    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.0", path: "pkg/stategraph" }
+    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.1", path: "pkg/stategraph" }
     caps: []
 }
 Dep {
     name: "stategraph.sqlite"
-    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.0", path: "pkg/stategraph-sqlite" }
+    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.1", path: "pkg/stategraph-sqlite" }
     caps: [.Clock, .Fs, .Random, .Stdio]
 }
 ```
@@ -35,7 +35,7 @@ Dep {
 Add the transitive `bsqlite` grant in `workspace.blood`:
 
 ```blood
-Grant { via: ["stategraph.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+Grant { via: ["stategraph.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }
 ```
 
 ## Quick Start
