@@ -3,7 +3,7 @@
 Standalone pure-Blood cyclic **StateGraph** engine split into a strict **zero-dependency, zero-capability** core (`pkg/stategraph`, `deps: []`, `caps: []`) and an optional SQLite WAL adapter (`pkg/stategraph-sqlite`, `deps: [stategraph, bsqlite]`).
 
 - **`pkg/stategraph` (`stategraph`)**: `SCHEMA_VERSION`, `migrations()`, `SCHEMA_SQL`, `Graph`, `Graph.validate_all()`, `CompiledGraph`, `step()`, `plan_time_travel()`, `build_lineage()`, `build_revision_chain()`, `Store` service interface, zero-cap `start`/`resume`/`continue_run`/`revert`/`fork`, `InMemoryStore`, `FaultyStore`, `assert_trace()`, typed `GraphError` with `.code()` and `.hint()`, `pkg/verify` deterministic simulation tests, and `blood bench` micro-benchmarks.
-- **`pkg/stategraph-sqlite` (`stategraph.sqlite`)**: `apply_migrations()`, `SqliteStore` implementing atomic single-transaction `commit_new_run`, `commit_step`, and `claim_pause_resume` (`BEGIN IMMEDIATE ... COMMIT`), wall-clock timestamps, and 256-bit CSPRNG pause tokens.
+- **`pkg/stategraph-sqlite` (`stategraph.sqlite`)**: `apply_migrations()`, `SqliteStore` (disk/WAL, seeds per-connection `bsqlite` RNG for Blood `0.0.27+`), `export_sqlite_bytes()`, and `SqliteStoreFromBytes` (in-memory SQLite snapshot store via `bsqlite.Database.open_memory_with_key`), implementing atomic single-transaction `commit_new_run`, `commit_step`, and `claim_pause_resume` (`BEGIN IMMEDIATE ... COMMIT`), wall-clock timestamps, and 256-bit CSPRNG pause tokens.
 
 ## Installation
 
@@ -12,7 +12,7 @@ Standalone pure-Blood cyclic **StateGraph** engine split into a strict **zero-de
 ```blood
 Dep {
     name: "stategraph"
-    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.1", path: "pkg/stategraph" }
+    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.2", path: "pkg/stategraph" }
     caps: []
 }
 ```
@@ -22,12 +22,12 @@ Dep {
 ```blood
 Dep {
     name: "stategraph"
-    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.1", path: "pkg/stategraph" }
+    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.2", path: "pkg/stategraph" }
     caps: []
 }
 Dep {
     name: "stategraph.sqlite"
-    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.1", path: "pkg/stategraph-sqlite" }
+    source: .Git { url: "https://github.com/calionauta/stategraph.blood.git", tag: "v0.2.2", path: "pkg/stategraph-sqlite" }
     caps: [.Clock, .Fs, .Random, .Stdio]
 }
 ```
